@@ -1,13 +1,14 @@
 
 const APP_ORIGIN = "https://nova-iamarquez.github.io";
 const MODEL = "@cf/zai-org/glm-4.7-flash";
-const VERSION = "0.6.2";
+const VERSION = "0.7.0";
 
 const validMemoryId = value =>
   typeof value === "string" &&
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 
 const memoryKey = id => `v1:${id}:notes`;
+const evaluationKey = id => `v1:${id}:evaluations`;
 
 const safeError = (value, secret) => {
   let message = String(value || "Error desconocido");
@@ -194,7 +195,185 @@ export default {
         }, 500);
       }
     }
+// NOVA CORE 0.7.0
+// MEMORIA DE EVALUACIONES
 
+// CONSULTAR EVALUACIONES
+if (
+  request.method === "GET" &&
+  url.pathname === "/api/evaluations"
+) {
+  if (!env.MEMORY) {
+    return json({
+      success: false,
+      error: "Memoria no configurada."
+    }, 503);
+  }
+
+  const id = url.searchParams.get("memory_id");
+
+  if (!validMemoryId(id)) {
+    return json({
+      success: false,
+      error: "Identificador inválido."
+    }, 400);
+  }
+
+  try {
+    const evaluations = await env.MEMORY.get(
+      evaluationKey(id),
+      "json"
+    ) || [];
+
+    return json({
+      success: true,
+      evaluations
+    });
+
+  } catch (error) {
+    console.error("EVALUATION READ ERROR:", error);
+
+    return json({
+      success: false,
+      error: "No se pudieron consultar las evaluaciones."
+    }, 500);
+  }
+}
+
+// GUARDAR EVALUACIÓN
+if (
+  request.method === "POST" &&
+  url.pathname === "/api/evaluations"
+) {
+  if (!env.MEMORY) {
+    return json({
+      success: false,
+      error: "Memoria no configurada."
+    }, 503);
+  }
+
+  try {
+    const body = await request.json();
+
+    const id = body.memory_id;
+    const title = typeof body.title === "string"
+      ? body.title.trim()
+      : "";
+
+    const evaluation = typeof body.evaluation === "string"
+      ? body.evaluation.trim()
+      : "";
+
+    if (!validMemoryId(id)) {
+      return json({
+        success: false,
+        error: "Identificador inválido."
+      }, 400);
+    }
+
+    if (
+      !title ||
+      title.length > 120 ||
+      !evaluation ||
+      evaluation.length > 10000
+    ) {
+      return json({
+        success: false,
+        error: "Título o evaluación inválidos."
+      }, 400);
+    }
+
+    const key = evaluationKey(id);
+
+    const evaluations = await env.MEMORY.get(
+      key,
+      "json"
+    ) || [];
+
+    const entry = {
+      id: crypto.randomUUID(),
+      title,
+      evaluation,
+      date: new Date().toISOString(),
+      state: "Pendiente de revisión humana"
+    };
+
+    evaluations.unshift(entry);
+
+    await env.MEMORY.put(
+      key,
+      JSON.stringify(evaluations.slice(0, 100))
+    );
+
+    return json({
+      success: true,
+      evaluation: entry
+    });
+
+  } catch (error) {
+    console.error("EVALUATION WRITE ERROR:", error);
+
+    return json({
+      success: false,
+      error: "No se pudo guardar la evaluación.",
+      detail: safeError(error.message)
+    }, 500);
+  }
+}
+
+// ELIMINAR EVALUACIÓN
+if (
+  request.method === "DELETE" &&
+  url.pathname === "/api/evaluations"
+) {
+  if (!env.MEMORY) {
+    return json({
+      success: false,
+      error: "Memoria no configurada."
+    }, 503);
+  }
+
+  const id = url.searchParams.get("memory_id");
+  const evaluationId = url.searchParams.get("evaluation_id");
+
+  if (!validMemoryId(id) || !evaluationId) {
+    return json({
+      success: false,
+      error: "Datos de eliminación inválidos."
+    }, 400);
+  }
+
+  try {
+    const key = evaluationKey(id);
+
+    const evaluations = await env.MEMORY.get(
+      key,
+      "json"
+    ) || [];
+
+    const updated = evaluations.filter(
+      item => item.id !== evaluationId
+    );
+
+    await env.MEMORY.put(
+      key,
+      JSON.stringify(updated)
+    );
+
+    return json({
+      success: true,
+      evaluations: updated
+    });
+
+  } catch (error) {
+    console.error("EVALUATION DELETE ERROR:", error);
+
+    return json({
+      success: false,
+      error: "No se pudo eliminar la evaluación."
+    }, 500);
+  }
+}
     // CONVERSACIÓN, MEMORIA E INVESTIGACIÓN
     if (request.method === "POST" && url.pathname === "/api/message") {
       if (!env.AI) {
