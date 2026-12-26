@@ -15,14 +15,20 @@ export default {
     };
 
     const json = (data, status = 200) =>
-      new Response(JSON.stringify(data), { status, headers });
+      new Response(JSON.stringify(data), {
+        status,
+        headers
+      });
 
     if (request.method === "OPTIONS") {
-      return new Response(null, { headers });
+      return new Response(null, { status: 204, headers });
     }
 
     if (origin && origin !== APP_ORIGIN) {
-      return json({ error: "Origen no autorizado" }, 403);
+      return json({
+        success: false,
+        error: "Origen no autorizado."
+      }, 403);
     }
 
     const url = new URL(request.url);
@@ -33,7 +39,7 @@ export default {
     ) {
       return json({
         name: "NOVA CORE",
-        version: "0.3.0",
+        version: "0.4.0",
         status: "online",
         ai_binding_configured: Boolean(env.AI),
         model: MODEL,
@@ -60,13 +66,17 @@ export default {
           typeof body.message !== "string" ||
           !body.message.trim()
         ) {
-          return json({ error: "Mensaje vacío o inválido." }, 400);
+          return json({
+            success: false,
+            error: "Mensaje vacío o inválido."
+          }, 400);
         }
 
         const message = body.message.trim();
 
         if (message.length > 6000) {
           return json({
+            success: false,
             error: "El mensaje supera el límite de 6000 caracteres."
           }, 400);
         }
@@ -80,7 +90,7 @@ para investigación, razonamiento, planificación y desarrollo de software.
 
 Tu función es ayudar a construir NOVA AI de forma progresiva.
 Responde en español, con claridad y precisión.
-Explica tus razonamientos y reconoce cuando no sabes algo.
+Explica tus conclusiones y reconoce cuando no sabes algo.
 No inventes resultados, pruebas ni capacidades.
 Propón soluciones verificables y divide los proyectos complejos
 en pasos pequeños.
@@ -93,17 +103,60 @@ Los cambios importantes requieren aprobación humana.`
               content: message
             }
           ],
-          max_tokens: 1000,
+          max_tokens: 1200,
           temperature: 0.6
         });
 
-        const answer =
-          typeof result === "string"
-            ? result
-            : result.response || result.output || "";
+        // Interpretar diferentes formatos de respuesta del modelo.
+        let answer = "";
+
+        if (typeof result === "string") {
+          answer = result;
+        } else if (result && typeof result === "object") {
+          // Formato compatible con Chat Completions.
+          answer =
+            result.choices?.[0]?.message?.content ??
+            result.result?.choices?.[0]?.message?.content ??
+            "";
+
+          // Otros formatos posibles.
+          if (!answer) {
+            answer =
+              result.response ??
+              result.output ??
+              result.text ??
+              result.content ??
+              "";
+          }
+
+          // Algunas respuestas pueden contener partes de texto.
+          if (Array.isArray(answer)) {
+            answer = answer
+              .filter(part => part && (
+                part.type === "text" ||
+                typeof part.text === "string"
+              ))
+              .map(part => part.text || "")
+              .join("");
+          }
+
+          // Convertir a texto si el contenido es válido.
+          if (typeof answer !== "string") {
+            answer = "";
+          }
+        }
+
+        answer = answer.trim();
 
         if (!answer) {
-          throw new Error("El modelo no devolvió una respuesta de texto.");
+          console.error(
+            "NOVA CORE: formato de respuesta no reconocido.",
+            JSON.stringify(result).slice(0, 4000)
+          );
+
+          throw new Error(
+            "El modelo respondió, pero no encontramos texto en su respuesta. Revisa los registros del Worker."
+          );
         }
 
         return json({
@@ -113,7 +166,7 @@ Los cambios importantes requieren aprobación humana.`
           reply: answer
         });
 
-     } catch (error) {
+      } catch (error) {
         console.error("NOVA CORE AI ERROR:", error);
         console.error("NOVA CORE AI ERROR MESSAGE:", error?.message);
         console.error("NOVA CORE AI ERROR STACK:", error?.stack);
@@ -127,6 +180,9 @@ Los cambios importantes requieren aprobación humana.`
       }
     }
 
-    return json({ error: "Ruta no encontrada." }, 404);
+    return json({
+      success: false,
+      error: "Ruta no encontrada."
+    }, 404);
   }
 };
