@@ -6,5 +6,11 @@
   "compatibility_date": "2026-12-26",
   "ai": {
     "binding": "AI"
-  }
+  },
+  "kv_namespaces": [
+    {
+      "binding": "MEMORY",
+      "id": "7d38fcdd1c1c467cbca95c8556877703"
+    }
+  ]
 }
