@@ -113,12 +113,16 @@ Los cambios importantes requieren aprobación humana.`
           reply: answer
         });
 
-      } catch (error) {
+     } catch (error) {
+        console.error("NOVA CORE AI ERROR:", error);
+        console.error("NOVA CORE AI ERROR MESSAGE:", error?.message);
+        console.error("NOVA CORE AI ERROR STACK:", error?.stack);
+
         return json({
           success: false,
           ai_connected: false,
           error: "No se pudo completar la consulta de inteligencia artificial.",
-          detail: error.message
+          detail: error?.message || "Error desconocido"
         }, 502);
       }
     }
