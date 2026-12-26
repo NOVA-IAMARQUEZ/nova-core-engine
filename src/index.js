@@ -1,7 +1,7 @@
 
 const APP_ORIGIN = "https://nova-iamarquez.github.io";
 const MODEL = "@cf/zai-org/glm-4.7-flash";
-const VERSION = "0.6.1";
+const VERSION = "0.6.2";
 
 const validMemoryId = value =>
   typeof value === "string" &&
@@ -11,11 +11,7 @@ const memoryKey = id => `v1:${id}:notes`;
 
 const safeError = (value, secret) => {
   let message = String(value || "Error desconocido");
-
-  if (secret) {
-    message = message.split(secret).join("[OCULTO]");
-  }
-
+  if (secret) message = message.split(secret).join("[OCULTO]");
   return message.slice(0, 1000);
 };
 
@@ -83,13 +79,8 @@ export default {
       }
 
       try {
-        const notes =
-          await env.MEMORY.get(memoryKey(id), "json") || [];
-
-        return json({
-          success: true,
-          notes
-        });
+        const notes = await env.MEMORY.get(memoryKey(id), "json") || [];
+        return json({ success: true, notes });
       } catch (error) {
         console.error("MEMORY READ ERROR:", error);
 
@@ -113,8 +104,9 @@ export default {
       try {
         const body = await request.json();
         const id = body.memory_id;
-        const note =
-          typeof body.text === "string" ? body.text.trim() : "";
+        const note = typeof body.text === "string"
+          ? body.text.trim()
+          : "";
 
         if (!validMemoryId(id)) {
           return json({
@@ -184,14 +176,9 @@ export default {
         const key = memoryKey(id);
         const notes = await env.MEMORY.get(key, "json") || [];
 
-        const updated = notes.filter(
-          note => note.id !== noteId
-        );
+        const updated = notes.filter(note => note.id !== noteId);
 
-        await env.MEMORY.put(
-          key,
-          JSON.stringify(updated)
-        );
+        await env.MEMORY.put(key, JSON.stringify(updated));
 
         return json({
           success: true,
@@ -341,9 +328,7 @@ export default {
               `[Fuente ${index + 1}]\n` +
               `Título: ${item.title || "Sin título"}\n` +
               `URL: ${item.url || ""}\n` +
-              `Información: ${String(
-                item.content || ""
-              ).slice(0, 1400)}`
+              `Información: ${String(item.content || "").slice(0, 1400)}`
             )
             .join("\n\n");
 
@@ -364,21 +349,15 @@ export default {
 
         let rememberedContext = "";
 
-        if (
-          env.MEMORY &&
-          validMemoryId(body.memory_id)
-        ) {
-          const notes =
-            await env.MEMORY.get(
-              memoryKey(body.memory_id),
-              "json"
-            ) || [];
+        if (env.MEMORY && validMemoryId(body.memory_id)) {
+          const notes = await env.MEMORY.get(
+            memoryKey(body.memory_id),
+            "json"
+          ) || [];
 
           rememberedContext = notes
             .slice(0, 20)
-            .map(note =>
-              `- ${String(note.text).slice(0, 2000)}`
-            )
+            .map(note => `- ${String(note.text).slice(0, 2000)}`)
             .join("\n");
         }
 
@@ -425,10 +404,14 @@ Si un recuerdo contradice el mensaje actual del usuario, pide aclaración.`;
                 : message
             }
           ],
-          max_tokens: 1200,
-          temperature: 0.6
+          max_completion_tokens: 1800,
+          temperature: 0.6,
+          chat_template_kwargs: {
+            enable_thinking: false
+          }
         });
 
+        // PROCESAR RESPUESTA DEL MODELO
         failureStage = "Procesamiento de respuesta del modelo";
 
         let answer = "";
@@ -436,10 +419,14 @@ Si un recuerdo contradice el mensaje actual del usuario, pide aclaración.`;
         if (typeof result === "string") {
           answer = result;
         } else if (result && typeof result === "object") {
-          answer =
+          const messageContent =
             result.choices?.[0]?.message?.content ??
-            result.result?.choices?.[0]?.message?.content ??
+            result.result?.choices?.[0]?.message?.content;
+
+          answer =
+            messageContent ??
             result.response ??
+            result.result?.response ??
             result.output ??
             result.text ??
             result.content ??
@@ -447,10 +434,9 @@ Si un recuerdo contradice el mensaje actual del usuario, pide aclaración.`;
 
           if (Array.isArray(answer)) {
             answer = answer
-              .filter(
-                part =>
-                  part &&
-                  typeof part.text === "string"
+              .filter(part =>
+                part &&
+                typeof part.text === "string"
               )
               .map(part => part.text)
               .join("");
@@ -464,13 +450,17 @@ Si un recuerdo contradice el mensaje actual del usuario, pide aclaración.`;
         answer = answer.trim();
 
         if (!answer) {
-          console.error(
-            "MODEL RESPONSE:",
-            JSON.stringify(result).slice(0, 4000)
-          );
+          console.error("MODEL RESPONSE EMPTY:", {
+            keys: result && typeof result === "object"
+              ? Object.keys(result)
+              : [],
+            choiceCount: result?.choices?.length || 0,
+            responsePresent: Boolean(result?.response),
+            nestedResponsePresent: Boolean(result?.result?.response)
+          });
 
           throw new Error(
-            "El modelo no devolvió una respuesta de texto."
+            "El modelo no devolvió texto. Revisa la respuesta de Workers AI."
           );
         }
 
