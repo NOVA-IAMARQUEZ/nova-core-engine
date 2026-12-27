@@ -1,14 +1,186 @@
 
 const APP_ORIGIN = "https://nova-iamarquez.github.io";
 const MODEL = "@cf/zai-org/glm-4.7-flash";
-const VERSION = "0.7.0";
+const VERSION = "0.8.0";
 
+const ADMIN_HEADER = "Authorization";
 const validMemoryId = value =>
   typeof value === "string" &&
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 
 const memoryKey = id => `v1:${id}:notes`;
 const evaluationKey = id => `v1:${id}:evaluations`;
+// ========================================
+// SEGURIDAD ADMINISTRATIVA NOVA CORE 0.8.0
+// ========================================
+
+// COMPARACIÓN SEGURA DE CLAVES
+function safeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") {
+    return false;
+  }
+
+  const encoder = new TextEncoder();
+  const x = encoder.encode(a);
+  const y = encoder.encode(b);
+
+  if (x.length !== y.length) return false;
+
+  let difference = 0;
+
+  for (let i = 0; i < x.length; i++) {
+    difference |= x[i] ^ y[i];
+  }
+
+  return difference === 0;
+}
+
+// IDENTIFICAR NIVEL ADMINISTRATIVO
+function getAdminRole(request, env) {
+  const authorization =
+    request.headers.get(ADMIN_HEADER) || "";
+
+  if (!authorization.startsWith("Bearer ")) {
+    return null;
+  }
+
+  const key = authorization.slice(7);
+
+  if (
+    env.NOVA_ADMIN_KEY &&
+    safeEqual(key, env.NOVA_ADMIN_KEY)
+  ) {
+    return "owner";
+  }
+
+  if (
+    env.NOVA_ADMIN2_KEY &&
+    safeEqual(key, env.NOVA_ADMIN2_KEY)
+  ) {
+    return "admin2";
+  }
+
+  return null;
+}
+
+// GENERAR HUELLA SEGURA DE SESIÓN
+async function sessionDigest(token, env) {
+  if (!env.NOVA_SESSION_SECRET) {
+    throw new Error(
+      "Secreto de sesiones no configurado."
+    );
+  }
+
+  const encoder = new TextEncoder();
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(env.NOVA_SESSION_SECRET),
+    {
+      name: "HMAC",
+      hash: "SHA-256"
+    },
+    false,
+    ["sign"]
+  );
+
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(token)
+  );
+
+  return Array.from(new Uint8Array(signature))
+    .map(byte =>
+      byte.toString(16).padStart(2, "0")
+    )
+    .join("");
+}
+
+// CREAR SESIÓN ADMINISTRATIVA
+async function createAdminSession(role, env) {
+  if (!env.MEMORY) {
+    throw new Error("Memoria no configurada.");
+  }
+
+  if (!["owner", "admin2"].includes(role)) {
+    throw new Error("Rol administrativo inválido.");
+  }
+
+  const randomBytes =
+    crypto.getRandomValues(new Uint8Array(32));
+
+  const token = Array.from(randomBytes)
+    .map(byte =>
+      byte.toString(16).padStart(2, "0")
+    )
+    .join("");
+
+  const now = Date.now();
+  const expiresAt = now + 30 * 60 * 1000;
+
+  const digest = await sessionDigest(token, env);
+
+  await env.MEMORY.put(
+    `v1:admin:sessions:${digest}`,
+    JSON.stringify({
+      role,
+      createdAt: now,
+      expiresAt
+    }),
+    {
+      expirationTtl: 1800
+    }
+  );
+
+  return {
+    token,
+    role,
+    expires_in: 1800,
+    expires_at: new Date(expiresAt).toISOString()
+  };
+}
+
+// CONSULTAR SESIÓN ADMINISTRATIVA
+async function getAdminSession(request, env) {
+  if (!env.MEMORY || !env.NOVA_SESSION_SECRET) {
+    return null;
+  }
+
+  const authorization =
+    request.headers.get(ADMIN_HEADER) || "";
+
+  if (!authorization.startsWith("Bearer ")) {
+    return null;
+  }
+
+  const token = authorization.slice(7);
+
+  if (!/^[0-9a-f]{64}$/i.test(token)) {
+    return null;
+  }
+
+  const digest = await sessionDigest(token, env);
+
+  const key = `v1:admin:sessions:${digest}`;
+
+  const session = await env.MEMORY.get(key, "json");
+
+  if (!session) {
+    return null;
+  }
+
+  if (
+    !["owner", "admin2"].includes(session.role) ||
+    !Number.isFinite(session.expiresAt) ||
+    session.expiresAt <= Date.now()
+  ) {
+    await env.MEMORY.delete(key);
+    return null;
+  }
+
+  return session;
+}
 
 const safeError = (value, secret) => {
   let message = String(value || "Error desconocido");
@@ -24,7 +196,7 @@ export default {
       "Content-Type": "application/json; charset=utf-8",
       "Access-Control-Allow-Origin": APP_ORIGIN,
       "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization",
       "Vary": "Origin"
     };
 
@@ -43,7 +215,176 @@ export default {
     }
 
     const url = new URL(request.url);
+// ========================================
+// ADMINISTRACIÓN: INICIAR SESIÓN
+// ========================================
 
+if (
+  request.method === "POST" &&
+  url.pathname === "/api/admin/login"
+) {
+  if (
+    !env.MEMORY ||
+    !env.NOVA_SESSION_SECRET ||
+    !env.NOVA_ADMIN_KEY ||
+    !env.NOVA_ADMIN2_KEY
+  ) {
+    return json({
+      success: false,
+      error: "Configuración administrativa incompleta."
+    }, 503);
+  }
+
+  try {
+    const body = await request.json();
+
+    const password =
+      typeof body.password === "string"
+        ? body.password
+        : "";
+
+    if (!password || password.length > 512) {
+      return json({
+        success: false,
+        error: "Credenciales inválidas."
+      }, 400);
+    }
+
+    let role = null;
+
+    if (safeEqual(password, env.NOVA_ADMIN_KEY)) {
+      role = "owner";
+    } else if (
+      safeEqual(password, env.NOVA_ADMIN2_KEY)
+    ) {
+      role = "admin2";
+    }
+
+    if (!role) {
+      return json({
+        success: false,
+        error: "Credenciales incorrectas."
+      }, 401);
+    }
+
+    const session = await createAdminSession(role, env);
+
+    return json({
+      success: true,
+      authenticated: true,
+      token: session.token,
+      role: session.role,
+      expires_in: session.expires_in,
+      expires_at: session.expires_at
+    });
+
+  } catch (error) {
+    console.error(
+      "ADMIN LOGIN ERROR:",
+      safeError(error.message, env.NOVA_SESSION_SECRET)
+    );
+
+    return json({
+      success: false,
+      error: "No se pudo iniciar la sesión."
+    }, 500);
+  }
+}
+    // ========================================
+// ADMINISTRACIÓN: CONSULTAR SESIÓN
+// ========================================
+
+if (
+  request.method === "GET" &&
+  url.pathname === "/api/admin/session"
+) {
+  try {
+    const session = await getAdminSession(request, env);
+
+    if (!session) {
+      return json({
+        success: false,
+        authenticated: false,
+        error: "Sesión inválida o caducada."
+      }, 401);
+    }
+
+    return json({
+      success: true,
+      authenticated: true,
+      role: session.role,
+      permissions: {
+        reviewEvaluations: true,
+        manageAdministrators: session.role === "owner",
+        deleteMemory: session.role === "owner",
+        deleteEvaluations: session.role === "owner"
+      },
+      expires_at: new Date(
+        session.expiresAt
+      ).toISOString()
+    });
+
+  } catch (error) {
+    return json({
+      success: false,
+      error: "No se pudo consultar la sesión."
+    }, 500);
+  }
+}
+    // ========================================
+// ADMINISTRACIÓN: CERRAR SESIÓN
+// ========================================
+
+if (
+  request.method === "POST" &&
+  url.pathname === "/api/admin/logout"
+) {
+  if (!env.MEMORY || !env.NOVA_SESSION_SECRET) {
+    return json({
+      success: false,
+      error: "Servicio de sesiones no disponible."
+    }, 503);
+  }
+
+  try {
+    const authorization =
+      request.headers.get(ADMIN_HEADER) || "";
+
+    if (!authorization.startsWith("Bearer ")) {
+      return json({
+        success: false,
+        error: "No existe una sesión válida."
+      }, 401);
+    }
+
+    const token = authorization.slice(7);
+
+    if (!/^[0-9a-f]{64}$/i.test(token)) {
+      return json({
+        success: false,
+        error: "Token de sesión inválido."
+      }, 401);
+    }
+
+    const digest = await sessionDigest(token, env);
+
+    await env.MEMORY.delete(
+      `v1:admin:sessions:${digest}`
+    );
+
+    return json({
+      success: true,
+      authenticated: false,
+      message: "Sesión cerrada correctamente."
+    });
+
+  } catch (error) {
+    return json({
+      success: false,
+      error: "No se pudo cerrar la sesión."
+    }, 500);
+  }
+}
     // ESTADO DEL SISTEMA
     if (
       request.method === "GET" &&
@@ -63,6 +404,14 @@ export default {
 
     // MEMORIA: CONSULTAR NOTAS
     if (request.method === "GET" && url.pathname === "/api/memory") {
+      const session = await getAdminSession(request, env);
+
+if (!session) {
+  return json({
+    success: false,
+    error: "Se requiere iniciar sesión para consultar la memoria."
+  }, 401);
+}
       if (!env.MEMORY) {
         return json({
           success: false,
@@ -95,6 +444,14 @@ export default {
 
     // MEMORIA: GUARDAR NOTA
     if (request.method === "POST" && url.pathname === "/api/memory") {
+      const session = await getAdminSession(request, env);
+
+if (!session) {
+  return json({
+    success: false,
+    error: "Se requiere iniciar sesión para guardar recuerdos."
+  }, 401);
+}
       if (!env.MEMORY) {
         return json({
           success: false,
@@ -156,6 +513,14 @@ export default {
 
     // MEMORIA: ELIMINAR NOTA
     if (request.method === "DELETE" && url.pathname === "/api/memory") {
+      const session = await getAdminSession(request, env);
+
+if (!session || session.role !== "owner") {
+  return json({
+    success: false,
+    error: "Solo el administrador principal puede eliminar recuerdos."
+  }, 403);
+}
       if (!env.MEMORY) {
         return json({
           success: false,
@@ -203,6 +568,14 @@ if (
   request.method === "GET" &&
   url.pathname === "/api/evaluations"
 ) {
+  const session = await getAdminSession(request, env);
+
+if (!session) {
+  return json({
+    success: false,
+    error: "Se requiere iniciar sesión para consultar evaluaciones."
+  }, 401);
+}
   if (!env.MEMORY) {
     return json({
       success: false,
@@ -245,6 +618,14 @@ if (
   request.method === "POST" &&
   url.pathname === "/api/evaluations"
 ) {
+  const session = await getAdminSession(request, env);
+
+if (!session) {
+  return json({
+    success: false,
+    error: "Se requiere iniciar sesión para guardar evaluaciones."
+  }, 401);
+}
   if (!env.MEMORY) {
     return json({
       success: false,
@@ -326,6 +707,14 @@ if (
   request.method === "DELETE" &&
   url.pathname === "/api/evaluations"
 ) {
+  const session = await getAdminSession(request, env);
+
+if (!session || session.role !== "owner") {
+  return json({
+    success: false,
+    error: "Solo el administrador principal puede eliminar evaluaciones."
+  }, 403);
+}
   if (!env.MEMORY) {
     return json({
       success: false,
@@ -470,8 +859,7 @@ if (
 
             return json({
               success: false,
-              error: "Tavily rechazó la solicitud de investigación.",
-              failed_stage: "Tavily",
+              errstage: "Tavily",
               search_status: searchResponse.status,
               detail
             }, 502);
@@ -520,25 +908,40 @@ if (
             }, 404);
           }
 
+          
           researchPerformed = true;
         }
 
-        // RECUPERAR MEMORIA
-        failureStage = "Recuperación de memoria";
+        // RECUPERAR MEMORIA CON PROTECCIÓN ADMINISTRATIVA
+failureStage = "Recuperación de memoria";
 
-        let rememberedContext = "";
+let rememberedContext = "";
+let adminSession = null;
 
-        if (env.MEMORY && validMemoryId(body.memory_id)) {
-          const notes = await env.MEMORY.get(
-            memoryKey(body.memory_id),
-            "json"
-          ) || [];
+try {
+  adminSession = await getAdminSession(request, env);
+} catch (error) {
+  console.error(
+    "ADMIN SESSION CHECK ERROR:",
+    safeError(error.message, env.NOVA_SESSION_SECRET)
+  );
+}
 
-          rememberedContext = notes
-            .slice(0, 20)
-            .map(note => `- ${String(note.text).slice(0, 2000)}`)
-            .join("\n");
-        }
+if (
+  adminSession &&
+  env.MEMORY &&
+  validMemoryId(body.memory_id)
+) {
+  const notes = await env.MEMORY.get(
+    memoryKey(body.memory_id),
+    "json"
+  ) || [];
+
+  rememberedContext = notes
+    .slice(0, 20)
+    .map(note => `- ${String(note.text).slice(0, 2000)}`)
+    .join("\n");
+}
 
         // INSTRUCCIONES DE NOVA
         const systemPrompt = `Eres NOVA, un asistente de inteligencia artificial para investigación, razonamiento, planificación y desarrollo de software.
