@@ -1609,7 +1609,12 @@ try {
 } catch (error) {
   console.error(
     "ADMIN SESSION CHECK ERROR:",
-    safeError(error.message, env.NOVA_SESSION_SECRET)
+    safeError(error?.message, [
+      env.NOVA_ADMIN_KEY,
+      env.NOVA_ADMIN2_KEY,
+      env.NOVA_SESSION_SECRET,
+      env.TAVILY_API_KEY
+    ])
   );
 }
 
@@ -1618,7 +1623,7 @@ if (
   env.MEMORY &&
   validMemoryId(body.memory_id)
 ) {
-  try {
+    try {
     await recordSecurityEvent(env, {
       actor: "owner",
       action: "read_memory_via_chat",
@@ -1627,7 +1632,16 @@ if (
       outcome: "allowed"
     });
   } catch (error) {
-    console.error("SECURITY AUDIT ERROR:", error);
+    console.error(
+      "SECURITY AUDIT ERROR:",
+      safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    );
+  }
 
     return json({
       success: false,
@@ -1655,9 +1669,16 @@ if (
       reason: "owner_required"
     });
   } catch (error) {
-    console.error("SECURITY AUDIT ERROR:", error);
+    console.error(
+      "SECURITY AUDIT ERROR:",
+      safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    );
   }
-
 } else if (!adminSession) {
   try {
     await recordSecurityEvent(env, {
@@ -1668,11 +1689,20 @@ if (
       reason: "missing_or_invalid_session"
     });
   } catch (error) {
-    console.error("SECURITY AUDIT ERROR:", error);
+    console.error(
+      "SECURITY AUDIT ERROR:",
+      safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    );
   }
 }
-        // INSTRUCCIONES DE NOVA
-        const systemPrompt = `Eres NOVA, un asistente de inteligencia artificial para investigación, razonamiento, planificación y desarrollo de software.
+
+// INSTRUCCIONES DE NOVA
+const systemPrompt = `Eres NOVA, un asistente de inteligencia artificial para investigación, razonamiento, planificación y desarrollo de software.
 
 Responde en español, con claridad y precisión.
 Explica tus conclusiones y reconoce cuando no sabes algo.
@@ -1789,16 +1819,16 @@ PROTECCIÓN DE MEMORIA E INVESTIGACIÓN:
           reply: answer
         });
 
-      } catch (error) {
-  const detail = safeError(
-    error?.message,
-    [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ]
-  );
+            } catch (error) {
+        const detail = safeError(
+          error?.message,
+          [
+            env.NOVA_ADMIN_KEY,
+            env.NOVA_ADMIN2_KEY,
+            env.NOVA_SESSION_SECRET,
+            env.TAVILY_API_KEY
+          ]
+        );
         console.error("NOVA CORE ERROR:", {
           stage: failureStage,
           message: detail
