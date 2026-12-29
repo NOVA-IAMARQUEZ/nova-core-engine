@@ -287,6 +287,130 @@ export default {
     }
 
     const url = new URL(request.url);
+
+    
+    /* ========================================
+       SISTEMA CENTRALIZADO DE APROBACIONES
+       CONEXIÓN WORKER - DURABLE OBJECT
+    ======================================== */
+
+    const approvalDecisionMatch = url.pathname.match(
+      /^\/api\/approvals\/([0-9a-f-]{36})\/decision$/i
+    );
+
+    const isApprovalRoute =
+      url.pathname === "/api/approvals" ||
+      approvalDecisionMatch !== null;
+
+    if (isApprovalRoute) {
+
+      if (!["GET", "POST"].includes(request.method)) {
+        return json({
+          success: false,
+          error: "Método no permitido."
+        }, 405);
+      }
+
+      /* VALIDAR SESIÓN ADMINISTRATIVA */
+
+      let session;
+
+      try {
+        session = await getAdminSession(request, env);
+      } catch (error) {
+        console.error("APPROVAL SESSION ERROR:", {
+          message: safeError(error?.message, [
+            env.NOVA_ADMIN_KEY,
+            env.NOVA_ADMIN2_KEY,
+            env.NOVA_SESSION_SECRET
+          ])
+        });
+
+        return json({
+          success: false,
+          error: "Servicio de sesiones no disponible."
+        }, 503);
+      }
+
+      if (!session) {
+        return json({
+          success: false,
+          error: "Se requiere una sesión administrativa."
+        }, 401);
+      }
+
+      /* COMPROBAR DURABLE OBJECT */
+
+      if (!env.NOVA_APPROVALS) {
+        return json({
+          success: false,
+          error: "Servicio de aprobaciones no configurado."
+        }, 503);
+      }
+
+      /* PREPARAR RUTA INTERNA */
+
+      const internalPath = approvalDecisionMatch
+        ? `/requests/${approvalDecisionMatch[1]}/decision`
+        : "/requests";
+
+      const internalHeaders = new Headers({
+        "X-NOVA-Actor-Role": session.role
+      });
+
+      let internalBody;
+
+      if (request.method === "POST") {
+        internalHeaders.set(
+          "Content-Type",
+          "application/json"
+        );
+
+        internalBody = await request.text();
+      }
+
+      /* CONECTAR CON DURABLE OBJECT */
+
+      try {
+        const id = env.NOVA_APPROVALS.idFromName(
+          "global-approvals"
+        );
+
+        const stub = env.NOVA_APPROVALS.get(id);
+
+        const internalRequest = new Request(
+          `https://nova-approvals.internal${internalPath}`,
+          {
+            method: request.method,
+            headers: internalHeaders,
+            body: internalBody
+          }
+        );
+
+        const durableResponse = await stub.fetch(
+          internalRequest
+        );
+
+        const data = await durableResponse.json();
+
+        return json(data, durableResponse.status);
+
+      } catch (error) {
+        console.error("APPROVAL DURABLE OBJECT ERROR:", {
+          message: safeError(error?.message, [
+            env.NOVA_ADMIN_KEY,
+            env.NOVA_ADMIN2_KEY,
+            env.NOVA_SESSION_SECRET
+          ])
+        });
+
+        return json({
+          success: false,
+          error: "No se pudo conectar con el servicio de aprobaciones."
+        }, 503);
+      }
+    }
+
 // ========================================
 // ADMINISTRACIÓN: INICIAR SESIÓN
 // ========================================
@@ -2032,3 +2156,280 @@ PROTECCIÓN DE MEMORIA E INVESTIGACIÓN:
     }, 404);
   }
 };
+
+
+/* =====================================================
+   NOVA CORE - SISTEMA CENTRALIZADO DE APROBACIONES
+   Almacenamiento SQLite mediante Durable Objects
+===================================================== */
+
+export class ApprovalsDurableObject {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+
+    this.ready = ctx.blockConcurrencyWhile(() => {
+      const sql = ctx.storage.sql;
+
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS approvals (
+          id TEXT PRIMARY KEY,
+          text TEXT NOT NULL,
+          state TEXT NOT NULL
+            CHECK (state IN ('Pendiente', 'Aprobada', 'Rechazada')),
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          decided_by TEXT,
+          decided_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS
+          idx_approvals_created_at
+          ON approvals(created_at);
+
+        CREATE TABLE IF NOT EXISTS approval_audit (
+          id TEXT PRIMARY KEY,
+          approval_id TEXT NOT NULL,
+          actor_role TEXT NOT NULL,
+          action TEXT NOT NULL,
+          timestamp TEXT NOT NULL
+        );
+
+        CREATE TRIGGER IF NOT EXISTS
+          approval_audit_no_update
+          BEFORE UPDATE ON approval_audit
+          BEGIN
+            SELECT RAISE(ABORT, 'Audit records cannot be updated');
+          END;
+
+        CREATE TRIGGER IF NOT EXISTS
+          approval_audit_no_delete
+          BEFORE DELETE ON approval_audit
+          BEGIN
+            SELECT RAISE(ABORT, 'Audit records cannot be deleted');
+          END;
+      `);
+    });
+  }
+
+  async fetch(request) {
+    await this.ready;
+
+    const url = new URL(request.url);
+    const role = request.headers.get("X-NOVA-Actor-Role");
+
+    const respond = (data, status = 200) =>
+      Response.json(data, { status });
+
+    if (!["owner", "admin2"].includes(role)) {
+      return respond({
+        success: false,
+        error: "Acceso administrativo requerido."
+      }, 401);
+    }
+
+    /* CONSULTAR SOLICITUDES */
+
+    if (
+      request.method === "GET" &&
+      url.pathname === "/requests"
+    ) {
+      const rows = this.ctx.storage.sql.exec(`
+        SELECT *
+        FROM approvals
+        ORDER BY created_at DESC
+        LIMIT 100
+      `).toArray();
+
+      return respond({
+        success: true,
+        approvals: rows
+      });
+    }
+
+        /* CREAR SOLICITUD: ADMIN2 */
+
+    if (
+      request.method === "POST" &&
+      url.pathname === "/requests"
+    ) {
+      if (role !== "admin2") {
+        return respond({
+          success: false,
+          error: "Solo ADMIN2 puede crear solicitudes."
+        }, 403);
+      }
+
+      let body;
+
+      try {
+        body = await request.json();
+      } catch {
+        return respond({
+          success: false,
+          error: "Solicitud JSON inválida."
+        }, 400);
+      }
+
+      if (
+        !body ||
+        typeof body.text !== "string" ||
+        !body.text.trim() ||
+        body.text.trim().length > 2000
+      ) {
+        return respond({
+          success: false,
+          error: "Texto inválido. Máximo 2000 caracteres."
+        }, 400);
+      }
+
+      const id = crypto.randomUUID();
+      const timestamp = new Date().toISOString();
+      const text = body.text.trim();
+
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO approvals
+          (id, text, state, created_by, created_at)
+          VALUES (?, ?, 'Pendiente', ?, ?)`,
+          id,
+          text,
+          role,
+          timestamp
+        );
+
+        this.ctx.storage.sql.exec(
+          `INSERT INTO approval_audit
+          (id, approval_id, actor_role, action, timestamp)
+          VALUES (?, ?, ?, ?, ?)`,
+          crypto.randomUUID(),
+          id,
+          role,
+          "created",
+          timestamp
+        );
+      });
+
+      return respond({
+        success: true,
+        approval_id: id,
+        state: "Pendiente"
+      }, 201);
+    }
+
+              /* APROBAR O RECHAZAR: OWNER */
+
+    const match = url.pathname.match(
+      /^\/requests\/([0-9a-f-]{36})\/decision$/i
+    );
+
+    if (
+      request.method === "POST" &&
+      match
+    ) {
+      if (role !== "owner") {
+        return respond({
+          success: false,
+          error: "Solo OWNER puede decidir solicitudes."
+        }, 403);
+      }
+
+      let body;
+
+      try {
+        body = await request.json();
+      } catch {
+        return respond({
+          success: false,
+          error: "Solicitud JSON inválida."
+        }, 400);
+      }
+
+      if (
+        !body ||
+        !["approved", "rejected"].includes(body.decision)
+      ) {
+        return respond({
+          success: false,
+          error: "Decisión inválida."
+        }, 400);
+      }
+
+      const id = match[1];
+      const timestamp = new Date().toISOString();
+
+      const result = this.ctx.storage.transactionSync(() => {
+        const existing = this.ctx.storage.sql.exec(
+          `SELECT id, state
+           FROM approvals
+           WHERE id = ?`,
+          id
+        ).toArray()[0];
+
+        if (!existing) {
+          return "NOT_FOUND";
+        }
+
+        if (existing.state !== "Pendiente") {
+          return "ALREADY_DECIDED";
+        }
+
+        const state =
+          body.decision === "approved"
+            ? "Aprobada"
+            : "Rechazada";
+
+        this.ctx.storage.sql.exec(
+          `UPDATE approvals
+           SET state = ?,
+               decided_by = ?,
+               decided_at = ?
+           WHERE id = ?
+             AND state = 'Pendiente'`,
+          state,
+          role,
+          timestamp,
+          id
+        );
+
+        this.ctx.storage.sql.exec(
+          `INSERT INTO approval_audit
+          (id, approval_id, actor_role, action, timestamp)
+          VALUES (?, ?, ?, ?, ?)`,
+          crypto.randomUUID(),
+          id,
+          role,
+          body.decision,
+          timestamp
+        );
+
+        return state;
+      });
+
+      if (result === "NOT_FOUND") {
+        return respond({
+          success: false,
+          error: "Solicitud no encontrada."
+        }, 404);
+      }
+
+      if (result === "ALREADY_DECIDED") {
+        return respond({
+          success: false,
+          error: "La solicitud ya tiene una decisión."
+        }, 409);
+      }
+
+      return respond({
+        success: true,
+        state: result,
+        message: "Decisión registrada. No se ejecutó ninguna acción."
+      });
+    }
+
+    return respond({
+      success: false,
+      error: "Ruta de aprobaciones no encontrada."
+    }, 404);
+  }
+}
