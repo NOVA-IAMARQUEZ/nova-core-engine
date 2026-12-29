@@ -1,4 +1,5 @@
 
+
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "nova-core-engine",
@@ -12,5 +13,19 @@
       "binding": "MEMORY",
       "id": "7d38fcdd1c1c467cbca95c8556877703"
     }
-  ]
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "NOVA_APPROVALS",
+        "class_name": "ApprovalsDurableObject"
+      }
+    ]
+  },
+  "exports": {
+    "ApprovalsDurableObject": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  }
 }
