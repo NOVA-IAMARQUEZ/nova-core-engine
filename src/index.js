@@ -141,10 +141,20 @@ async function createAdminSession(role, env) {
   };
 }
 
+function createSessionServiceError() {
+  const error = new Error(
+    "Servicio de sesiones no disponible."
+  );
+
+  error.code = "SESSION_SERVICE_UNAVAILABLE";
+
+  return error;
+}
+
 // CONSULTAR SESIÓN ADMINISTRATIVA
 async function getAdminSession(request, env) {
   if (!env.MEMORY || !env.NOVA_SESSION_SECRET) {
-    return null;
+    throw createSessionServiceError();
   }
 
   const authorization =
@@ -160,26 +170,31 @@ async function getAdminSession(request, env) {
     return null;
   }
 
-  const digest = await sessionDigest(token, env);
+  try {
+    const digest = await sessionDigest(token, env);
 
-  const key = `v1:admin:sessions:${digest}`;
+    const key = `v1:admin:sessions:${digest}`;
 
-  const session = await env.MEMORY.get(key, "json");
+    const session = await env.MEMORY.get(key, "json");
 
-  if (!session) {
-    return null;
+    if (!session) {
+      return null;
+    }
+
+    if (
+      !["owner", "admin2"].includes(session.role) ||
+      !Number.isFinite(session.expiresAt) ||
+      session.expiresAt <= Date.now()
+    ) {
+      await env.MEMORY.delete(key);
+      return null;
+    }
+
+    return session;
+
+  } catch (error) {
+    throw createSessionServiceError();
   }
-
-  if (
-    !["owner", "admin2"].includes(session.role) ||
-    !Number.isFinite(session.expiresAt) ||
-    session.expiresAt <= Date.now()
-  ) {
-    await env.MEMORY.delete(key);
-    return null;
-  }
-
-  return session;
 }
 
 // ========================================
@@ -426,14 +441,20 @@ if (
         session.expiresAt
       ).toISOString()
     });
-
   } catch (error) {
-    return json({
-      success: false,
-      error: "No se pudo consultar la sesión."
-    }, 500);
+  const serviceUnavailable =
+    error?.code === "SESSION_SERVICE_UNAVAILABLE";
+
+  return json({
+    success: false,
+    authenticated: false,
+    error: serviceUnavailable
+      ? "Servicio de sesiones no disponible."
+      : "No se pudo consultar la sesión."
+  }, serviceUnavailable ? 503 : 500);
   }
-}
+ }
+  
     // ========================================
 // ADMINISTRACIÓN: CERRAR SESIÓN
 // ========================================
@@ -507,22 +528,28 @@ if (
       message: "Sesión cerrada correctamente."
     });
 
-} catch (error) {
-  console.error("ADMIN LOGOUT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
+  } catch (error) {
+    const serviceUnavailable =
+      error?.code === "SESSION_SERVICE_UNAVAILABLE";
+
+    console.error("ADMIN LOGOUT ERROR:", {
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
 
     return json({
-    success: false,
-    error: "No se pudo cerrar la sesión."
-  }, 500);
+      success: false,
+      error: serviceUnavailable
+        ? "Servicio de sesiones no disponible."
+        : "No se pudo cerrar la sesión."
+    }, serviceUnavailable ? 503 : 500);
   }
 }
+
 
 // ESTADO DEL SISTEMA
     if (
@@ -543,7 +570,27 @@ if (
 
     // MEMORIA: CONSULTAR NOTAS
 if (request.method === "GET" && url.pathname === "/api/memory") {
-  const session = await getAdminSession(request, env);
+  
+  let session;
+
+  try {
+    session = await getAdminSession(request, env);
+  } catch (error) {
+    console.error("MEMORY SESSION CHECK ERROR:", {
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
+
+    return json({
+      success: false,
+      error: "Servicio de sesiones no disponible."
+    }, 503);
+  }
+  
   if (!session) {
     
     try {
@@ -669,7 +716,27 @@ if (request.method === "GET" && url.pathname === "/api/memory") {
 
     // MEMORIA: GUARDAR NOTA
 if (request.method === "POST" && url.pathname === "/api/memory") {
-  const session = await getAdminSession(request, env);
+  
+  let session;
+
+  try {
+    session = await getAdminSession(request, env);
+  } catch (error) {
+    console.error("MEMORY SESSION CHECK ERROR:", {
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
+
+    return json({
+      success: false,
+      error: "Servicio de sesiones no disponible."
+    }, 503);
+  }
+  
 
   if (!session) {
     try {
@@ -822,7 +889,27 @@ if (request.method === "POST" && url.pathname === "/api/memory") {
 
 // MEMORIA: ELIMINAR NOTA
 if (request.method === "DELETE" && url.pathname === "/api/memory") {
-  const session = await getAdminSession(request, env);
+  
+  let session;
+
+  try {
+    session = await getAdminSession(request, env);
+  } catch (error) {
+    console.error("MEMORY SESSION CHECK ERROR:", {
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
+
+    return json({
+      success: false,
+      error: "Servicio de sesiones no disponible."
+    }, 503);
+  }
+  
 
   if (!session || session.role !== "owner") {
     try {
@@ -942,8 +1029,27 @@ if (
   request.method === "GET" &&
   url.pathname === "/api/evaluations"
 ) {
-  const session = await getAdminSession(request, env);
+  
+  let session;
 
+  try {
+    session = await getAdminSession(request, env);
+  } catch (error) {
+    console.error("EVALUATION SESSION CHECK ERROR:", {
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
+
+    return json({
+      success: false,
+      error: "Servicio de sesiones no disponible."
+    }, 503);
+  }
+  
   if (!session) {
     try {
       await recordSecurityEvent(env, {
@@ -1067,8 +1173,27 @@ if (
   request.method === "POST" &&
   url.pathname === "/api/evaluations"
 ) {
-  const session = await getAdminSession(request, env);
+  
+  let session;
 
+  try {
+    session = await getAdminSession(request, env);
+  } catch (error) {
+    console.error("EVALUATION SESSION CHECK ERROR:", {
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
+
+    return json({
+      success: false,
+      error: "Servicio de sesiones no disponible."
+    }, 503);
+  }
+  
   if (!session) {
     try {
       await recordSecurityEvent(env, {
@@ -1234,7 +1359,25 @@ if (
   request.method === "DELETE" &&
   url.pathname === "/api/evaluations"
 ) {
-  const session = await getAdminSession(request, env);
+  let session;
+
+  try {
+    session = await getAdminSession(request, env);
+  } catch (error) {
+    console.error("EVALUATION SESSION CHECK ERROR:", {
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
+
+    return json({
+      success: false,
+      error: "Servicio de sesiones no disponible."
+    }, 503);
+  }
 
   if (!session || session.role !== "owner") {
     try {
@@ -1356,8 +1499,27 @@ if (
   request.method === "GET" &&
   url.pathname === "/api/admin/security-events"
 ) {
-  const session = await getAdminSession(request, env);
+  let session;
 
+  try {
+    session = await getAdminSession(request, env);
+    
+  } catch (error) {
+    console.error("SECURITY EVENTS SESSION CHECK ERROR:", {
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
+
+    return json({
+      success: false,
+      error: "Servicio de sesiones no disponible."
+    }, 503);
+  }
+  
   if (!session || session.role !== "owner") {
     try {
       await recordSecurityEvent(env, {
@@ -1603,10 +1765,12 @@ failureStage = "Recuperación de memoria";
 
 let rememberedContext = "";
 let adminSession = null;
+let sessionCheckFailed = false;   
 
 try {
   adminSession = await getAdminSession(request, env);
 } catch (error) {
+  sessionCheckFailed = true;
   console.error(
     "ADMIN SESSION CHECK ERROR:",
     safeError(error?.message, [
@@ -1678,7 +1842,7 @@ if (
       ])
     );
   }
-} else if (!adminSession) {
+} else if (!adminSession && !sessionCheckFailed) {
   try {
     await recordSecurityEvent(env, {
       actor: "unauthenticated",
@@ -1812,6 +1976,7 @@ PROTECCIÓN DE MEMORIA E INVESTIGACIÓN:
           success: true,
           ai_connected: true,
           memory_context_loaded: Boolean(rememberedContext),
+          session_check_failed: sessionCheckFailed,
           research_performed: researchPerformed,
           research_sources: researchSources,
           model: MODEL,
