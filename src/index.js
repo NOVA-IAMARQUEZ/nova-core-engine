@@ -1623,7 +1623,7 @@ if (
   env.MEMORY &&
   validMemoryId(body.memory_id)
 ) {
-    try {
+      try {
     await recordSecurityEvent(env, {
       actor: "owner",
       action: "read_memory_via_chat",
@@ -1641,7 +1641,6 @@ if (
         env.TAVILY_API_KEY
       ])
     );
-  }
 
     return json({
       success: false,
