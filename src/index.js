@@ -359,6 +359,7 @@ if (
     }
 
     const session = await createAdminSession(role, env);
+
 try {
   await recordSecurityEvent(env, {
     actor: role,
@@ -367,6 +368,23 @@ try {
     outcome: "allowed"
   });
 } catch (error) {
+  try {
+    const digest = await sessionDigest(session.token, env);
+
+    await env.MEMORY.delete(
+      `v1:admin:sessions:${digest}`
+    );
+  } catch (cleanupError) {
+    console.error("ADMIN LOGIN SESSION CLEANUP ERROR:", {
+      message: safeError(cleanupError?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
+  }
+
   console.error("SECURITY AUDIT ERROR:", {
     message: safeError(error?.message, [
       env.NOVA_ADMIN_KEY,
