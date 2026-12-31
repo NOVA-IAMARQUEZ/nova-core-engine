@@ -309,10 +309,11 @@ export default {
     /* ========================================
        SISTEMA CENTRALIZADO DE APROBACIONES
        CONEXIÓN WORKER - DURABLE OBJECT
+       SEGURIDAD DE ENTRADA
     ======================================== */
 
     const approvalDecisionMatch = url.pathname.match(
-      /^\/api\/approvals\/([0-9a-f-]{36})\/decision$/i
+      /^\/api\/approvals\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\/decision$/i
     );
 
     const isApprovalRoute =
@@ -356,6 +357,13 @@ export default {
         }, 401);
       }
 
+      if (!["owner", "admin2"].includes(session.role)) {
+        return json({
+          success: false,
+          error: "Rol administrativo inválido."
+        }, 403);
+      }
+
       /* COMPROBAR DURABLE OBJECT */
 
       if (!env.NOVA_APPROVALS) {
@@ -363,6 +371,30 @@ export default {
           success: false,
           error: "Servicio de aprobaciones no configurado."
         }, 503);
+      }
+
+      /* VALIDAR MÉTODO Y PERMISOS */
+
+      if (
+        request.method === "POST" &&
+        approvalDecisionMatch &&
+        session.role !== "owner"
+      ) {
+        return json({
+          success: false,
+          error: "Solo OWNER puede decidir solicitudes."
+        }, 403);
+      }
+
+      if (
+        request.method === "POST" &&
+        !approvalDecisionMatch &&
+        session.role !== "admin2"
+      ) {
+        return json({
+          success: false,
+          error: "Solo ADMIN2 puede crear solicitudes."
+        }, 403);
       }
 
       /* PREPARAR RUTA INTERNA */
@@ -377,13 +409,101 @@ export default {
 
       let internalBody;
 
+      /* LÍMITE ESTRICTO DEL CUERPO: 8 KiB */
+
       if (request.method === "POST") {
+
+        const MAX_BODY_SIZE = 8192;
+
+        const contentLength =
+          request.headers.get("Content-Length");
+
+        if (contentLength !== null) {
+          if (!/^\d+$/.test(contentLength)) {
+            return json({
+              success: false,
+              error: "Tamaño de solicitud inválido."
+            }, 400);
+          }
+
+          if (Number(contentLength) > MAX_BODY_SIZE) {
+            return json({
+              success: false,
+              error: "Solicitud demasiado grande."
+            }, 413);
+          }
+        }
+
+        if (!request.body) {
+          return json({
+            success: false,
+            error: "Cuerpo de solicitud vacío."
+          }, 400);
+        }
+
+        const reader = request.body.getReader();
+        const chunks = [];
+        let totalBytes = 0;
+
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+
+            if (done) break;
+
+            totalBytes += value.byteLength;
+
+            if (totalBytes > MAX_BODY_SIZE) {
+              await reader.cancel();
+
+              return json({
+                success: false,
+                error: "Solicitud demasiado grande."
+              }, 413);
+            }
+
+            chunks.push(value);
+          }
+
+          const completeBody = new Uint8Array(totalBytes);
+          let offset = 0;
+
+          for (const chunk of chunks) {
+            completeBody.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+
+          internalBody = new TextDecoder(
+            "utf-8",
+            { fatal: true }
+          ).decode(completeBody);
+
+        } catch (error) {
+          console.error("APPROVAL BODY ERROR:", {
+            message: safeError(error?.message, [
+              env.NOVA_ADMIN_KEY,
+              env.NOVA_ADMIN2_KEY,
+              env.NOVA_SESSION_SECRET
+            ])
+          });
+
+          return json({
+            success: false,
+            error: "No se pudo leer la solicitud."
+          }, 400);
+        }
+
+        if (!internalBody.trim()) {
+          return json({
+            success: false,
+            error: "Cuerpo de solicitud vacío."
+          }, 400);
+        }
+
         internalHeaders.set(
           "Content-Type",
           "application/json"
         );
-
-        internalBody = await request.text();
       }
 
       /* CONECTAR CON DURABLE OBJECT */
@@ -429,191 +549,277 @@ export default {
     }
 
 
-// ADMINISTRACIÓN: INICIAR SESIÓN
-// ========================================
-
-if (
-  request.method === "POST" &&
-  url.pathname === "/api/admin/login"
-) {
-  if (
-    !env.MEMORY ||
-    !env.NOVA_SESSION_SECRET ||
-    !env.NOVA_ADMIN_KEY ||
-    !env.NOVA_ADMIN2_KEY
-  ) {
-    return json({
-      success: false,
-      error: "Configuración administrativa incompleta."
-    }, 503);
-  }
-
-  try {
-    // VALIDAR TAMAÑO DEL CUERPO
-    const rawBody = await request.text();
+    // ADMINISTRACIÓN: INICIAR SESIÓN
+    // ========================================
 
     if (
-      new TextEncoder().encode(rawBody).length > 2048
+      request.method === "POST" &&
+      url.pathname === "/api/admin/login"
     ) {
-      return json({
-        success: false,
-        error: "La solicitud supera el tamaño permitido."
-      }, 413);
-    }
 
-    // VALIDAR JSON
-    let body;
+      if (
+        !env.MEMORY ||
+        !env.NOVA_SESSION_SECRET ||
+        !env.NOVA_ADMIN_KEY ||
+        !env.NOVA_ADMIN2_KEY
+      ) {
+        return json({
+          success: false,
+          error: "Configuración administrativa incompleta."
+        }, 503);
+      }
 
-    try {
-      body = JSON.parse(rawBody);
-    } catch {
-      return json({
-        success: false,
-        error: "La solicitud contiene JSON inválido."
-      }, 400);
-    }
-
-    if (
-      !body ||
-      typeof body !== "object" ||
-      Array.isArray(body)
-    ) {
-      return json({
-        success: false,
-        error: "Formato de solicitud inválido."
-      }, 400);
-    }
-
-    const password =
-      typeof body.password === "string"
-        ? body.password
-        : "";
-
-    if (!password || password.length > 512) {
-      return json({
-        success: false,
-        error: "Credenciales inválidas."
-      }, 400);
-    }
-
-    let role = null;
-
-    if (safeEqual(password, env.NOVA_ADMIN_KEY)) {
-      role = "owner";
-    } else if (
-      safeEqual(password, env.NOVA_ADMIN2_KEY)
-    ) {
-      role = "admin2";
-    }
-
-    // REGISTRAR INTENTO DENEGADO
-    if (!role) {
       try {
-        await recordSecurityEvent(env, {
-          actor: "unauthenticated",
-          action: "admin_login",
-          resource: "admin_session",
-          outcome: "denied",
-          reason: "invalid_credentials"
+
+        /* VALIDAR TAMAÑO DEL CUERPO */
+
+        const MAX_LOGIN_BODY = 2048;
+
+        const contentLength =
+          request.headers.get("Content-Length");
+
+        if (contentLength !== null) {
+          if (!/^\d+$/.test(contentLength)) {
+            return json({
+              success: false,
+              error: "Tamaño de solicitud inválido."
+            }, 400);
+          }
+
+          if (Number(contentLength) > MAX_LOGIN_BODY) {
+            return json({
+              success: false,
+              error: "La solicitud supera el tamaño permitido."
+            }, 413);
+          }
+        }
+
+        if (!request.body) {
+          return json({
+            success: false,
+            error: "Cuerpo de solicitud vacío."
+          }, 400);
+        }
+
+        const reader = request.body.getReader();
+        const chunks = [];
+        let totalBytes = 0;
+
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+
+            if (done) break;
+
+            totalBytes += value.byteLength;
+
+            if (totalBytes > MAX_LOGIN_BODY) {
+              await reader.cancel();
+
+              return json({
+                success: false,
+                error: "La solicitud supera el tamaño permitido."
+              }, 413);
+            }
+
+            chunks.push(value);
+          }
+        } catch {
+          return json({
+            success: false,
+            error: "No se pudo leer la solicitud."
+          }, 400);
+        }
+
+        const completeBody = new Uint8Array(totalBytes);
+        let offset = 0;
+
+        for (const chunk of chunks) {
+          completeBody.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+
+        let rawBody;
+
+        try {
+          rawBody = new TextDecoder(
+            "utf-8",
+            { fatal: true }
+          ).decode(completeBody);
+        } catch {
+          return json({
+            success: false,
+            error: "Codificación de solicitud inválida."
+          }, 400);
+        }
+
+        /* VALIDAR JSON */
+
+        let body;
+
+        try {
+          body = JSON.parse(rawBody);
+        } catch {
+          return json({
+            success: false,
+            error: "La solicitud contiene JSON inválido."
+          }, 400);
+        }
+
+        if (
+          !body ||
+          typeof body !== "object" ||
+          Array.isArray(body)
+        ) {
+          return json({
+            success: false,
+            error: "Formato de solicitud inválido."
+          }, 400);
+        }
+
+        /* VALIDAR CONTRASEÑA */
+
+        const password =
+          typeof body.password === "string"
+            ? body.password
+            : "";
+
+        if (
+          !password ||
+          password.length > 512
+        ) {
+          return json({
+            success: false,
+            error: "Credenciales inválidas."
+          }, 400);
+        }
+
+        /* IDENTIFICAR ROL */
+
+        let role = null;
+
+        if (safeEqual(password, env.NOVA_ADMIN_KEY)) {
+          role = "owner";
+        } else if (
+          safeEqual(password, env.NOVA_ADMIN2_KEY)
+        ) {
+          role = "admin2";
+        }
+
+        /* REGISTRAR INTENTO DENEGADO */
+
+        if (!role) {
+          try {
+            await recordSecurityEvent(env, {
+              actor: "unauthenticated",
+              action: "admin_login",
+              resource: "admin_session",
+              outcome: "denied",
+              reason: "invalid_credentials"
+            });
+          } catch (error) {
+            console.error("SECURITY AUDIT ERROR:", {
+              message: safeError(error?.message, [
+                env.NOVA_ADMIN_KEY,
+                env.NOVA_ADMIN2_KEY,
+                env.NOVA_SESSION_SECRET,
+                env.TAVILY_API_KEY
+              ])
+            });
+          }
+
+          return json({
+            success: false,
+            error: "Credenciales incorrectas."
+          }, 401);
+        }
+
+        /* CREAR SESIÓN ADMINISTRATIVA */
+
+        const session = await createAdminSession(
+          role,
+          env
+        );
+
+        /* REGISTRAR INICIO DE SESIÓN */
+
+        try {
+          await recordSecurityEvent(env, {
+            actor: role,
+            action: "admin_login",
+            resource: "admin_session",
+            outcome: "allowed"
+          });
+
+        } catch (error) {
+
+          /* REVOCAR SESIÓN SI FALLA LA AUDITORÍA */
+
+          try {
+            const digest = await sessionDigest(
+              session.token,
+              env
+            );
+
+            await env.MEMORY.delete(
+              `v1:admin:sessions:${digest}`
+            );
+
+          } catch (cleanupError) {
+            console.error(
+              "ADMIN LOGIN SESSION CLEANUP ERROR:",
+              safeError(cleanupError?.message, [
+                env.NOVA_ADMIN_KEY,
+                env.NOVA_ADMIN2_KEY,
+                env.NOVA_SESSION_SECRET,
+                env.TAVILY_API_KEY
+              ])
+            );
+          }
+
+          console.error("SECURITY AUDIT ERROR:", {
+            message: safeError(error?.message, [
+              env.NOVA_ADMIN_KEY,
+              env.NOVA_ADMIN2_KEY,
+              env.NOVA_SESSION_SECRET,
+              env.TAVILY_API_KEY
+            ])
+          });
+
+          return json({
+            success: false,
+            error: "No se pudo registrar el inicio de sesión."
+          }, 503);
+        }
+
+        return json({
+          success: true,
+          authenticated: true,
+          token: session.token,
+          role: session.role,
+          expires_in: session.expires_in,
+          expires_at: session.expires_at
         });
+
       } catch (error) {
-        console.error("SECURITY AUDIT ERROR:", {
-          message: safeError(error?.message, [
+
+        console.error(
+          "ADMIN LOGIN ERROR:",
+          safeError(error?.message, [
             env.NOVA_ADMIN_KEY,
             env.NOVA_ADMIN2_KEY,
             env.NOVA_SESSION_SECRET,
             env.TAVILY_API_KEY
           ])
-        });
-      }
+        );
 
-      return json({
-        success: false,
-        error: "Credenciales incorrectas."
-      }, 401);
+        return json({
+          success: false,
+          error: "No se pudo iniciar la sesión."
+        }, 500);
+      }
     }
 
-    // CREAR SESIÓN ADMINISTRATIVA
-    const session = await createAdminSession(role, env);
-
-    // REGISTRAR INICIO DE SESIÓN
-    try {
-      await recordSecurityEvent(env, {
-        actor: role,
-        action: "admin_login",
-        resource: "admin_session",
-        outcome: "allowed"
-      });
-    } catch (error) {
-      try {
-        const digest = await sessionDigest(
-          session.token,
-          env
-        );
-
-        await env.MEMORY.delete(
-          `v1:admin:sessions:${digest}`
-        );
-      } catch (cleanupError) {
-        console.error(
-          "ADMIN LOGIN SESSION CLEANUP ERROR:",
-          {
-            message: safeError(
-              cleanupError?.message,
-              [
-                env.NOVA_ADMIN_KEY,
-                env.NOVA_ADMIN2_KEY,
-                env.NOVA_SESSION_SECRET,
-                env.TAVILY_API_KEY
-              ]
-            )
-          }
-        );
-      }
-
-      console.error("SECURITY AUDIT ERROR:", {
-        message: safeError(error?.message, [
-          env.NOVA_ADMIN_KEY,
-          env.NOVA_ADMIN2_KEY,
-          env.NOVA_SESSION_SECRET,
-          env.TAVILY_API_KEY
-        ])
-      });
-
-      return json({
-        success: false,
-        error: "No se pudo registrar el inicio de sesión."
-      }, 503);
-    }
-
-    return json({
-      success: true,
-      authenticated: true,
-      token: session.token,
-      role: session.role,
-      expires_in: session.expires_in,
-      expires_at: session.expires_at
-    });
-
-  } catch (error) {
-    console.error(
-      "ADMIN LOGIN ERROR:",
-      safeError(error?.message, [
-        env.NOVA_ADMIN_KEY,
-        env.NOVA_ADMIN2_KEY,
-        env.NOVA_SESSION_SECRET,
-        env.TAVILY_API_KEY
-      ])
-    );
-
-    return json({
-      success: false,
-      error: "No se pudo iniciar la sesión."
-    }, 500);
-  }
-}
-
-    
 // ========================================
 // ADMINISTRACIÓN: CONSULTAR SESIÓN
 // ========================================
@@ -1956,8 +2162,14 @@ if (
   }
 }
 
+    
     // CONVERSACIÓN, MEMORIA E INVESTIGACIÓN
-    if (request.method === "POST" && url.pathname === "/api/message") {
+
+    if (
+      request.method === "POST" &&
+      url.pathname === "/api/message"
+    ) {
+
       if (!env.AI) {
         return json({
           success: false,
@@ -1969,7 +2181,139 @@ if (
       let failureStage = "validación";
 
       try {
-        const body = await request.json();
+
+        /* VALIDAR TAMAÑO DEL CUERPO */
+
+        const MAX_MESSAGE_BODY = 16384;
+
+        const contentLength =
+          request.headers.get("Content-Length");
+
+        if (contentLength !== null) {
+
+          if (!/^\d+$/.test(contentLength)) {
+            return json({
+              success: false,
+              error: "Tamaño de solicitud inválido."
+            }, 400);
+          }
+
+          if (Number(contentLength) > MAX_MESSAGE_BODY) {
+            return json({
+              success: false,
+              error: "La solicitud supera el tamaño permitido."
+            }, 413);
+          }
+        }
+
+        if (!request.body) {
+          return json({
+            success: false,
+            error: "Cuerpo de solicitud vacío."
+          }, 400);
+        }
+
+        /* LECTURA LIMITADA DEL CUERPO */
+
+        const reader = request.body.getReader();
+        const chunks = [];
+        let totalBytes = 0;
+
+        try {
+
+          while (true) {
+
+            const { done, value } = await reader.read();
+
+            if (done) break;
+
+            totalBytes += value.byteLength;
+
+            if (totalBytes > MAX_MESSAGE_BODY) {
+              await reader.cancel();
+
+              return json({
+                success: false,
+                error: "La solicitud supera el tamaño permitido."
+              }, 413);
+            }
+
+            chunks.push(value);
+          }
+
+        } catch (error) {
+
+          console.error(
+            "MESSAGE BODY READ ERROR:",
+            safeError(error?.message, [
+              env.NOVA_ADMIN_KEY,
+              env.NOVA_ADMIN2_KEY,
+              env.NOVA_SESSION_SECRET,
+              env.TAVILY_API_KEY
+            ])
+          );
+
+          return json({
+            success: false,
+            error: "No se pudo leer la solicitud."
+          }, 400);
+        }
+
+        /* RECONSTRUIR CUERPO */
+
+        const completeBody = new Uint8Array(totalBytes);
+        let offset = 0;
+
+        for (const chunk of chunks) {
+          completeBody.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+
+        let rawBody;
+
+        try {
+
+          rawBody = new TextDecoder(
+            "utf-8",
+            { fatal: true }
+          ).decode(completeBody);
+
+        } catch {
+
+          return json({
+            success: false,
+            error: "Codificación de solicitud inválida."
+          }, 400);
+        }
+
+        /* VALIDAR JSON */
+
+        let body;
+
+        try {
+
+          body = JSON.parse(rawBody);
+
+        } catch {
+
+          return json({
+            success: false,
+            error: "La solicitud contiene JSON inválido."
+          }, 400);
+        }
+
+        if (
+          !body ||
+          typeof body !== "object" ||
+          Array.isArray(body)
+        ) {
+          return json({
+            success: false,
+            error: "Formato de solicitud inválido."
+          }, 400);
+        }
+
+        /* VALIDAR MENSAJE */
 
         if (
           typeof body.message !== "string" ||
@@ -1989,7 +2333,8 @@ if (
             error: "Mensaje demasiado largo."
           }, 400);
         }
-
+        
+         
         // INVESTIGACIÓN WEB CON TAVILY
         let researchContext = "";
         let researchPerformed = false;
@@ -2002,10 +2347,10 @@ if (
         if (researchMatch) {
           const query = researchMatch[1].trim();
 
-          if (!query) {
+          if (!query || query.length > 1000) {
             return json({
               success: false,
-              error: "Escribe qué deseas investigar."
+              error: "La consulta de investigación está vacía o es demasiado larga."
             }, 400);
           }
 
@@ -2019,201 +2364,393 @@ if (
 
           failureStage = "Conexión con Tavily";
 
-          const searchResponse = await fetch(
-            "https://api.tavily.com/search",
-            {
-              method: "POST",
-              headers: {
-                "Authorization": `Bearer ${env.TAVILY_API_KEY}`,
-                "Content-Type": "application/json"
-              },
-              body: JSON.stringify({
-                query,
-                search_depth: "basic",
-                max_results: 5,
-                topic: "general"
-              })
-            }
-          );
+          let searchResponse;
 
-          if (!searchResponse.ok) {
-            const errorBody = await searchResponse.text();
-
-            const detail = safeError(
-  errorBody || searchResponse.statusText,
-  [
-    env.NOVA_ADMIN_KEY,
-    env.NOVA_ADMIN2_KEY,
-    env.NOVA_SESSION_SECRET,
-    env.TAVILY_API_KEY
-  ]
-);
-
-            console.error(
-              "TAVILY HTTP ERROR:",
-              searchResponse.status,
-              detail
+          try {
+            searchResponse = await fetch(
+              "https://api.tavily.com/search",
+              {
+                method: "POST",
+                headers: {
+                  "Authorization": `Bearer ${env.TAVILY_API_KEY}`,
+                  "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                  query,
+                  search_depth: "basic",
+                  max_results: 5,
+                  topic: "general"
+                }),
+                signal: AbortSignal.timeout(20000)
+              }
             );
+          } catch (error) {
+            console.error("TAVILY CONNECTION ERROR:", {
+              message: safeError(error?.message, [
+                env.NOVA_ADMIN_KEY,
+                env.NOVA_ADMIN2_KEY,
+                env.NOVA_SESSION_SECRET,
+                env.TAVILY_API_KEY
+              ])
+            });
 
             return json({
               success: false,
+              error: "No se pudo conectar con el servicio de investigación.",
+              failed_stage: "Tavily"
+            }, 502);
+          }
+
+          if (!searchResponse.ok) {
+            console.error("TAVILY HTTP ERROR:", {
+              status: searchResponse.status
+            });
+
+            return json({
+              success: false,
+              error: "El servicio de investigación rechazó la consulta.",
               failed_stage: "Tavily",
-              search_status: searchResponse.status,
-              detail
+              search_status: searchResponse.status
             }, 502);
           }
 
           failureStage = "Lectura de resultados de Tavily";
 
-          const searchData = await searchResponse.json();
+          let searchText = "";
 
-          if (searchData.error) {
+          try {
+            const reader = searchResponse.body?.getReader();
+
+            if (!reader) {
+              throw new Error("Respuesta de Tavily sin contenido.");
+            }
+
+            const chunks = [];
+            let totalBytes = 0;
+            const MAX_TAVILY_BYTES = 65536;
+
+            while (true) {
+              const { done, value } = await reader.read();
+
+              if (done) break;
+
+              totalBytes += value.byteLength;
+
+              if (totalBytes > MAX_TAVILY_BYTES) {
+                await reader.cancel();
+                throw new Error("Respuesta de Tavily demasiado grande.");
+              }
+
+              chunks.push(value);
+            }
+
+            const combined = new Uint8Array(totalBytes);
+            let offset = 0;
+
+            for (const chunk of chunks) {
+              combined.set(chunk, offset);
+              offset += chunk.byteLength;
+            }
+
+            searchText = new TextDecoder(
+              "utf-8",
+              { fatal: true }
+            ).decode(combined);
+
+          } catch (error) {
+            console.error("TAVILY RESPONSE READ ERROR:", {
+              message: safeError(error?.message, [
+                env.NOVA_ADMIN_KEY,
+                env.NOVA_ADMIN2_KEY,
+                env.NOVA_SESSION_SECRET,
+                env.TAVILY_API_KEY
+              ])
+            });
+
             return json({
               success: false,
-              error: "Tavily devolvió un error.",
-              failed_stage: "Tavily",
-              detail: safeError(
-                searchData.error,
-                env.TAVILY_API_KEY
-              )
+              error: "No se pudo leer correctamente la respuesta de investigación.",
+              failed_stage: "Tavily"
             }, 502);
           }
 
-          const results = Array.isArray(searchData.results)
-            ? searchData.results.slice(0, 5)
-            : [];
+          let searchData;
 
-          researchSources = results.map(item => ({
-            title: String(item.title || "Sin título"),
-            url: String(item.url || "")
-          }));
-
-          researchContext = results
-            .map((item, index) =>
-              `[Fuente ${index + 1}]\n` +
-              `Título: ${item.title || "Sin título"}\n` +
-              `URL: ${item.url || ""}\n` +
-              `Información: ${String(item.content || "").slice(0, 1400)}`
-            )
-            .join("\n\n");
-
-          if (!researchContext) {
+          try {
+            searchData = JSON.parse(searchText);
+          } catch {
             return json({
               success: false,
-              error: "La búsqueda no encontró resultados.",
-              failed_stage: "Resultados de Tavily",
-              search_status: searchResponse.status
+              error: "El servicio de investigación devolvió una respuesta no válida.",
+              failed_stage: "Tavily"
+            }, 502);
+          }
+
+          if (
+            !searchData ||
+            typeof searchData !== "object" ||
+            !Array.isArray(searchData.results)
+          ) {
+            return json({
+              success: false,
+              error: "La estructura de los resultados de investigación no es válida.",
+              failed_stage: "Tavily"
+            }, 502);
+          }
+
+          const results = searchData.results.slice(0, 5);
+          const safeResults = [];
+          let totalContextLength = 0;
+
+          for (const item of results) {
+            if (!item || typeof item !== "object") continue;
+
+            const title =
+              typeof item.title === "string"
+                ? item.title.trim().slice(0, 200)
+                : "Sin título";
+
+            const content =
+              typeof item.content === "string"
+                ? item.content.trim().slice(0, 1400)
+                : "";
+
+            let safeUrl = "";
+
+            if (typeof item.url === "string") {
+              try {
+                const parsedUrl = new URL(item.url);
+
+                if (
+                  parsedUrl.protocol === "https:" &&
+                  parsedUrl.hostname &&
+                  !parsedUrl.username &&
+                  !parsedUrl.password
+                ) {
+                  safeUrl = parsedUrl.href.slice(0, 2048);
+                }
+              } catch {
+                safeUrl = "";
+              }
+            }
+
+            if (!content && !safeUrl) continue;
+
+            const entry =
+              `[Fuente ${safeResults.length + 1}]\n` +
+              `Título: ${title}\n` +
+              `URL: ${safeUrl || "No disponible"}\n` +
+              `Información: ${content}`;
+
+            if (totalContextLength + entry.length > 8000) {
+              break;
+            }
+
+            totalContextLength += entry.length;
+
+            safeResults.push({
+              title,
+              url: safeUrl,
+              context: entry
+            });
+          }
+
+          if (safeResults.length === 0) {
+            return json({
+              success: false,
+              error: "La búsqueda no encontró resultados utilizables.",
+              failed_stage: "Resultados de Tavily"
             }, 404);
           }
 
-          
+          researchSources = safeResults.map(item => ({
+            title: item.title,
+            url: item.url
+          }));
+
+          researchContext = safeResults
+            .map(item => item.context)
+            .join("\n\n");
+
           researchPerformed = true;
         }
-
+             
+       
         // RECUPERAR MEMORIA CON PROTECCIÓN ADMINISTRATIVA
-failureStage = "Recuperación de memoria";
+        failureStage = "Recuperación de memoria";
 
-let rememberedContext = "";
-let adminSession = null;
-let sessionCheckFailed = false;   
+        let rememberedContext = "";
+        let adminSession = null;
+        let sessionCheckFailed = false;
 
-try {
-  adminSession = await getAdminSession(request, env);
-} catch (error) {
-  sessionCheckFailed = true;
-  console.error(
-    "ADMIN SESSION CHECK ERROR:",
-    safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  );
-}
+        try {
+          adminSession = await getAdminSession(request, env);
+        } catch (error) {
+          sessionCheckFailed = true;
 
-if (
-  adminSession?.role === "owner" &&
-  env.MEMORY &&
-  validMemoryId(body.memory_id)
-) {
-      try {
-    await recordSecurityEvent(env, {
-      actor: "owner",
-      action: "read_memory_via_chat",
-      resource: "memory",
-      resource_id: body.memory_id,
-      outcome: "allowed"
-    });
-  } catch (error) {
-    console.error(
-      "SECURITY AUDIT ERROR:",
-      safeError(error?.message, [
-        env.NOVA_ADMIN_KEY,
-        env.NOVA_ADMIN2_KEY,
-        env.NOVA_SESSION_SECRET,
-        env.TAVILY_API_KEY
-      ])
-    );
+          console.error(
+            "ADMIN SESSION CHECK ERROR:",
+            safeError(error?.message, [
+              env.NOVA_ADMIN_KEY,
+              env.NOVA_ADMIN2_KEY,
+              env.NOVA_SESSION_SECRET,
+              env.TAVILY_API_KEY
+            ])
+          );
+        }
 
-    return json({
-      success: false,
-      error: "No se pudo registrar la auditoría. Consulta bloqueada."
-    }, 503);
-  }
+        if (
+          adminSession?.role === "owner" &&
+          env.MEMORY &&
+          validMemoryId(body.memory_id)
+        ) {
+          // REGISTRAR INTENTO DE LECTURA AUTORIZADA
+          try {
+            await recordSecurityEvent(env, {
+              actor: "owner",
+              action: "read_memory_via_chat",
+              resource: "memory",
+              resource_id: body.memory_id,
+              outcome: "allowed"
+            });
+          } catch (error) {
+            console.error(
+              "SECURITY AUDIT ERROR:",
+              safeError(error?.message, [
+                env.NOVA_ADMIN_KEY,
+                env.NOVA_ADMIN2_KEY,
+                env.NOVA_SESSION_SECRET,
+                env.TAVILY_API_KEY
+              ])
+            );
 
-  const notes = await env.MEMORY.get(
-    memoryKey(body.memory_id),
-    "json"
-  ) || [];
+            return json({
+              success: false,
+              error: "No se pudo registrar la auditoría. Consulta bloqueada."
+            }, 503);
+          }
 
-  rememberedContext = notes
-    .slice(0, 20)
-    .map(note => `- ${String(note.text).slice(0, 2000)}`)
-    .join("\n");
+          // RECUPERAR Y VALIDAR NOTAS
+          let notes;
 
-} else if (adminSession?.role === "admin2") {
-  try {
-    await recordSecurityEvent(env, {
-      actor: "admin2",
-      action: "read_memory_via_chat",
-      resource: "memory",
-      outcome: "denied",
-      reason: "owner_required"
-    });
-  } catch (error) {
-    console.error(
-      "SECURITY AUDIT ERROR:",
-      safeError(error?.message, [
-        env.NOVA_ADMIN_KEY,
-        env.NOVA_ADMIN2_KEY,
-        env.NOVA_SESSION_SECRET,
-        env.TAVILY_API_KEY
-      ])
-    );
-  }
-} else if (!adminSession && !sessionCheckFailed) {
-  try {
-    await recordSecurityEvent(env, {
-      actor: "unauthenticated",
-      action: "read_memory_via_chat",
-      resource: "memory",
-      outcome: "denied",
-      reason: "missing_or_invalid_session"
-    });
-  } catch (error) {
-    console.error(
-      "SECURITY AUDIT ERROR:",
-      safeError(error?.message, [
-        env.NOVA_ADMIN_KEY,
-        env.NOVA_ADMIN2_KEY,
-        env.NOVA_SESSION_SECRET,
-        env.TAVILY_API_KEY
-      ])
-    );
-  }
-}
+          try {
+            notes = await env.MEMORY.get(
+              memoryKey(body.memory_id),
+              "json"
+            );
+          } catch (error) {
+            console.error(
+              "MEMORY READ ERROR:",
+              safeError(error?.message, [
+                env.NOVA_ADMIN_KEY,
+                env.NOVA_ADMIN2_KEY,
+                env.NOVA_SESSION_SECRET,
+                env.TAVILY_API_KEY
+              ])
+            );
 
+            return json({
+              success: false,
+              error: "No se pudo recuperar la memoria."
+            }, 503);
+          }
+
+          if (notes === null) {
+            notes = [];
+          }
+
+          if (!Array.isArray(notes)) {
+            console.error("MEMORY DATA FORMAT ERROR:", {
+              reason: "Stored memory is not an array."
+            });
+
+            return json({
+              success: false,
+              error: "El formato de la memoria almacenada no es válido."
+            }, 503);
+          }
+
+          // LIMITAR CANTIDAD Y TAMAÑO DEL CONTEXTO
+          const MAX_MEMORY_NOTES = 20;
+          const MAX_NOTE_LENGTH = 1200;
+          const MAX_MEMORY_CONTEXT = 8000;
+
+          const safeNotes = [];
+          let memoryContextLength = 0;
+
+          for (const note of notes.slice(0, MAX_MEMORY_NOTES)) {
+            if (
+              !note ||
+              typeof note !== "object" ||
+              typeof note.text !== "string"
+            ) {
+              continue;
+            }
+
+            const text = note.text.trim().slice(0, MAX_NOTE_LENGTH);
+
+            if (!text) continue;
+
+            const entry = `- ${text}`;
+
+            if (
+              memoryContextLength + entry.length >
+              MAX_MEMORY_CONTEXT
+            ) {
+              break;
+            }
+
+            safeNotes.push(entry);
+            memoryContextLength += entry.length;
+          }
+
+          rememberedContext = safeNotes.join("\n");
+
+        } else if (adminSession?.role === "admin2") {
+          // ADMIN2 NO PUEDE LEER MEMORIA
+          try {
+            await recordSecurityEvent(env, {
+              actor: "admin2",
+              action: "read_memory_via_chat",
+              resource: "memory",
+              outcome: "denied",
+              reason: "owner_required"
+            });
+          } catch (error) {
+            console.error(
+              "SECURITY AUDIT ERROR:",
+              safeError(error?.message, [
+                env.NOVA_ADMIN_KEY,
+                env.NOVA_ADMIN2_KEY,
+                env.NOVA_SESSION_SECRET,
+                env.TAVILY_API_KEY
+              ])
+            );
+          }
+
+        } else if (!adminSession && !sessionCheckFailed) {
+          // REGISTRAR INTENTO SIN SESIÓN VÁLIDA
+          try {
+            await recordSecurityEvent(env, {
+              actor: "unauthenticated",
+              action: "read_memory_via_chat",
+              resource: "memory",
+              outcome: "denied",
+              reason: "missing_or_invalid_session"
+            });
+          } catch (error) {
+            console.error(
+              "SECURITY AUDIT ERROR:",
+              safeError(error?.message, [
+                env.NOVA_ADMIN_KEY,
+                env.NOVA_ADMIN2_KEY,
+                env.NOVA_SESSION_SECRET,
+                env.TAVILY_API_KEY
+              ])
+            );
+          }
+        }
+ 
 // INSTRUCCIONES DE NOVA
 const systemPrompt = `Eres NOVA, un asistente de inteligencia artificial para investigación, razonamiento, planificación y desarrollo de software.
 
@@ -2269,6 +2806,7 @@ PROTECCIÓN DE MEMORIA E INVESTIGACIÓN:
           }
         });
 
+        
         // PROCESAR RESPUESTA DEL MODELO
         failureStage = "Procesamiento de respuesta del modelo";
 
@@ -2276,6 +2814,7 @@ PROTECCIÓN DE MEMORIA E INVESTIGACIÓN:
 
         if (typeof result === "string") {
           answer = result;
+
         } else if (result && typeof result === "object") {
           const messageContent =
             result.choices?.[0]?.message?.content ??
@@ -2310,15 +2849,17 @@ PROTECCIÓN DE MEMORIA E INVESTIGACIÓN:
         if (!answer) {
           console.error("MODEL RESPONSE EMPTY:", {
             keys: result && typeof result === "object"
-              ? Object.keys(result)
+              ? Object.keys(result).slice(0, 20)
               : [],
-            choiceCount: result?.choices?.length || 0,
+            choiceCount: Array.isArray(result?.choices)
+              ? result.choices.length
+              : 0,
             responsePresent: Boolean(result?.response),
             nestedResponsePresent: Boolean(result?.result?.response)
           });
 
           throw new Error(
-            "El modelo no devolvió texto. Revisa la respuesta de Workers AI."
+            "El modelo no devolvió una respuesta válida."
           );
         }
 
@@ -2333,7 +2874,7 @@ PROTECCIÓN DE MEMORIA E INVESTIGACIÓN:
           reply: answer
         });
 
-            } catch (error) {
+      } catch (error) {
         const detail = safeError(
           error?.message,
           [
@@ -2343,6 +2884,7 @@ PROTECCIÓN DE MEMORIA E INVESTIGACIÓN:
             env.TAVILY_API_KEY
           ]
         );
+
         console.error("NOVA CORE ERROR:", {
           stage: failureStage,
           message: detail
@@ -2353,10 +2895,9 @@ PROTECCIÓN DE MEMORIA E INVESTIGACIÓN:
           ai_connected: Boolean(env.AI),
           error: "No se pudo completar la consulta.",
           failed_stage: failureStage,
-          detail
+          detail: "Consulta los registros del Worker para obtener información técnica."
         }, 502);
       }
-    }
 
     return json({
       success: false,
@@ -2370,6 +2911,7 @@ PROTECCIÓN DE MEMORIA E INVESTIGACIÓN:
    NOVA CORE - SISTEMA CENTRALIZADO DE APROBACIONES
    Almacenamiento SQLite mediante Durable Objects
 ===================================================== */
+
 
 export class ApprovalsDurableObject {
   constructor(ctx, env) {
@@ -2425,9 +2967,103 @@ export class ApprovalsDurableObject {
 
     const url = new URL(request.url);
     const role = request.headers.get("X-NOVA-Actor-Role");
+    const sql = this.ctx.storage.sql;
 
     const respond = (data, status = 200) =>
       Response.json(data, { status });
+
+    const validUUID = value =>
+      typeof value === "string" &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+
+    const readJsonBody = async (maxBytes = 8192) => {
+      const contentLength = request.headers.get("Content-Length");
+
+      if (contentLength !== null) {
+        if (
+          !/^\d+$/.test(contentLength) ||
+          Number(contentLength) > maxBytes
+        ) {
+          return {
+            success: false,
+            status: 413
+          };
+        }
+      }
+
+      if (!request.body) {
+        return {
+          success: false,
+          status: 400
+        };
+      }
+
+      const reader = request.body.getReader();
+      const chunks = [];
+      let totalBytes = 0;
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+
+          if (done) break;
+
+          totalBytes += value.byteLength;
+
+          if (totalBytes > maxBytes) {
+            await reader.cancel();
+
+            return {
+              success: false,
+              status: 413
+            };
+          }
+
+          chunks.push(value);
+        }
+
+        const combined = new Uint8Array(totalBytes);
+        let offset = 0;
+
+        for (const chunk of chunks) {
+          combined.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+
+        const text = new TextDecoder(
+          "utf-8",
+          { fatal: true }
+        ).decode(combined);
+
+        const data = JSON.parse(text);
+
+        if (
+          !data ||
+          typeof data !== "object" ||
+          Array.isArray(data)
+        ) {
+          return {
+            success: false,
+            status: 400
+          };
+        }
+
+        return {
+          success: true,
+          data
+        };
+
+      } catch {
+        try {
+          await reader.cancel();
+        } catch {}
+
+        return {
+          success: false,
+          status: 400
+        };
+      }
+    };
 
     if (!["owner", "admin2"].includes(role)) {
       return respond({
@@ -2436,27 +3072,40 @@ export class ApprovalsDurableObject {
       }, 401);
     }
 
-    /* CONSULTAR SOLICITUDES */
-
+    // CONSULTAR SOLICITUDES
     if (
       request.method === "GET" &&
       url.pathname === "/requests"
     ) {
-      const rows = this.ctx.storage.sql.exec(`
-        SELECT *
-        FROM approvals
-        ORDER BY created_at DESC
-        LIMIT 100
-      `).toArray();
+      try {
+        const approvals = sql.exec(`
+          SELECT
+            id,
+            text,
+            state,
+            created_by,
+            created_at,
+            decided_by,
+            decided_at
+          FROM approvals
+          ORDER BY created_at DESC
+          LIMIT 100
+        `).toArray();
 
-      return respond({
-        success: true,
-        approvals: rows
-      });
+        return respond({
+          success: true,
+          approvals
+        });
+
+      } catch {
+        return respond({
+          success: false,
+          error: "No se pudieron consultar las solicitudes."
+        }, 500);
+      }
     }
 
-        /* CREAR SOLICITUD: ADMIN2 */
-
+    // CREAR SOLICITUD: SOLO ADMIN2
     if (
       request.method === "POST" &&
       url.pathname === "/requests"
@@ -2468,72 +3117,88 @@ export class ApprovalsDurableObject {
         }, 403);
       }
 
-      let body;
+      const parsed = await readJsonBody(8192);
 
-      try {
-        body = await request.json();
-      } catch {
+      if (!parsed.success) {
         return respond({
           success: false,
-          error: "Solicitud JSON inválida."
-        }, 400);
+          error: parsed.status === 413
+            ? "La solicitud supera el tamaño permitido."
+            : "El contenido de la solicitud no es válido."
+        }, parsed.status);
       }
 
       if (
-        !body ||
-        typeof body.text !== "string" ||
-        !body.text.trim() ||
-        body.text.trim().length > 2000
+        typeof parsed.data.text !== "string" ||
+        !parsed.data.text.trim() ||
+        parsed.data.text.trim().length > 2000
       ) {
         return respond({
           success: false,
-          error: "Texto inválido. Máximo 2000 caracteres."
+          error: "El texto debe tener entre 1 y 2000 caracteres."
         }, 400);
       }
 
       const id = crypto.randomUUID();
       const timestamp = new Date().toISOString();
-      const text = body.text.trim();
+      const text = parsed.data.text.trim();
 
-      this.ctx.storage.transactionSync(() => {
-        this.ctx.storage.sql.exec(
-          `INSERT INTO approvals
-          (id, text, state, created_by, created_at)
-          VALUES (?, ?, 'Pendiente', ?, ?)`,
+      try {
+        this.ctx.storage.transactionSync(() => {
+          sql.exec(
+            `INSERT INTO approvals (
+              id,
+              text,
+              state,
+              created_by,
+              created_at
+            ) VALUES (?, ?, ?, ?, ?)`,
+            id,
+            text,
+            "Pendiente",
+            "admin2",
+            timestamp
+          );
+
+          sql.exec(
+            `INSERT INTO approval_audit (
+              id,
+              approval_id,
+              actor_role,
+              action,
+              timestamp
+            ) VALUES (?, ?, ?, ?, ?)`,
+            crypto.randomUUID(),
+            id,
+            "admin2",
+            "created",
+            timestamp
+          );
+        });
+
+        return respond({
+          success: true,
           id,
-          text,
-          role,
-          timestamp
-        );
+          state: "Pendiente",
+          message: "Solicitud creada correctamente."
+        }, 201);
 
-        this.ctx.storage.sql.exec(
-          `INSERT INTO approval_audit
-          (id, approval_id, actor_role, action, timestamp)
-          VALUES (?, ?, ?, ?, ?)`,
-          crypto.randomUUID(),
-          id,
-          role,
-          "created",
-          timestamp
-        );
-      });
-
-      return respond({
-        success: true,
-        approval_id: id,
-        state: "Pendiente"
-      }, 201);
+      } catch {
+        return respond({
+          success: false,
+          error: "No se pudo guardar la solicitud."
+        }, 500);
+      }
     }
 
-              /* APROBAR O RECHAZAR: OWNER */
-
-    const match = url.pathname.match(
+    // VALIDAR RUTA DE DECISIÓN
+    const decisionMatch = url.pathname.match(
       /^\/requests\/([0-9a-f-]{36})\/decision$/i
     );
 
     if (
       request.method === "POST" &&
-      match
+      decisionMatch
     ) {
       if (role !== "owner") {
         return respond({
@@ -2542,102 +3207,131 @@ export class ApprovalsDurableObject {
         }, 403);
       }
 
-      let body;
+      const approvalId = decisionMatch[1];
+
+      if (!validUUID(approvalId)) {
+        return respond({
+          success: false,
+          error: "Identificador de solicitud no válido."
+        }, 400);
+      }
+
+      const parsed = await readJsonBody(8192);
+
+      if (!parsed.success) {
+        return respond({
+          success: false,
+          error: parsed.status === 413
+            ? "La decisión supera el tamaño permitido."
+            : "El contenido de la decisión no es válido."
+        }, parsed.status);
+      }
+
+      const decision = parsed.data.decision;
+
+      if (!["approved", "rejected"].includes(decision)) {
+        return respond({
+          success: false,
+          error: "La decisión debe ser approved o rejected."
+        }, 400);
+      }
+
+      const newState =
+        decision === "approved"
+          ? "Aprobada"
+          : "Rechazada";
+
+      const timestamp = new Date().toISOString();
 
       try {
-        body = await request.json();
+        let outcome = null;
+
+        this.ctx.storage.transactionSync(() => {
+          const existing = sql.exec(
+            `SELECT id, state
+             FROM approvals
+             WHERE id = ?`,
+            approvalId
+          ).toArray()[0];
+
+          if (!existing) {
+            outcome = "not_found";
+            return;
+          }
+
+          if (existing.state !== "Pendiente") {
+            outcome = "already_decided";
+            return;
+          }
+
+          sql.exec(
+            `UPDATE approvals
+             SET state = ?,
+                 decided_by = ?,
+                 decided_at = ?
+             WHERE id = ?
+               AND state = 'Pendiente'`,
+            newState,
+            "owner",
+            timestamp,
+            approvalId
+          );
+
+          sql.exec(
+            `INSERT INTO approval_audit (
+              id,
+              approval_id,
+              actor_role,
+              action,
+              timestamp
+            ) VALUES (?, ?, ?, ?, ?)`,
+            crypto.randomUUID(),
+            approvalId,
+            "owner",
+            decision,
+            timestamp
+          );
+
+          outcome = "success";
+        });
+
+        if (outcome === "not_found") {
+          return respond({
+            success: false,
+            error: "La solicitud no existe."
+          }, 404);
+        }
+
+        if (outcome === "already_decided") {
+          return respond({
+            success: false,
+            error: "Esta solicitud ya fue decidida."
+          }, 409);
+        }
+
+        if (outcome !== "success") {
+          throw new Error("Resultado de decisión no válido.");
+        }
+
+        return respond({
+          success: true,
+          id: approvalId,
+          state: newState,
+          message: "Decisión registrada. No se ejecutó ninguna acción."
+        });
+
       } catch {
         return respond({
           success: false,
-          error: "Solicitud JSON inválida."
-        }, 400);
+          error: "No se pudo registrar la decisión."
+        }, 500);
       }
-
-      if (
-        !body ||
-        !["approved", "rejected"].includes(body.decision)
-      ) {
-        return respond({
-          success: false,
-          error: "Decisión inválida."
-        }, 400);
-      }
-
-      const id = match[1];
-      const timestamp = new Date().toISOString();
-
-      const result = this.ctx.storage.transactionSync(() => {
-        const existing = this.ctx.storage.sql.exec(
-          `SELECT id, state
-           FROM approvals
-           WHERE id = ?`,
-          id
-        ).toArray()[0];
-
-        if (!existing) {
-          return "NOT_FOUND";
-        }
-
-        if (existing.state !== "Pendiente") {
-          return "ALREADY_DECIDED";
-        }
-
-        const state =
-          body.decision === "approved"
-            ? "Aprobada"
-            : "Rechazada";
-
-        this.ctx.storage.sql.exec(
-          `UPDATE approvals
-           SET state = ?,
-               decided_by = ?,
-               decided_at = ?
-           WHERE id = ?
-             AND state = 'Pendiente'`,
-          state,
-          role,
-          timestamp,
-          id
-        );
-
-        this.ctx.storage.sql.exec(
-          `INSERT INTO approval_audit
-          (id, approval_id, actor_role, action, timestamp)
-          VALUES (?, ?, ?, ?, ?)`,
-          crypto.randomUUID(),
-          id,
-          role,
-          body.decision,
-          timestamp
-        );
-
-        return state;
-      });
-
-      if (result === "NOT_FOUND") {
-        return respond({
-          success: false,
-          error: "Solicitud no encontrada."
-        }, 404);
-      }
-
-      if (result === "ALREADY_DECIDED") {
-        return respond({
-          success: false,
-          error: "La solicitud ya tiene una decisión."
-        }, 409);
-      }
-
-      return respond({
-        success: true,
-        state: result,
-        message: "Decisión registrada. No se ejecutó ninguna acción."
-      });
     }
 
     return respond({
       success: false,
-      error: "Ruta de aprobaciones no encontrada."
+      error: "Ruta no encontrada."
     }, 404);
   }
 }
+
