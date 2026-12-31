@@ -3,13 +3,30 @@ const APP_ORIGIN = "https://nova-iamarquez.github.io";
 const MODEL = "@cf/zai-org/glm-4.7-flash";
 const VERSION = "0.8.0";
 
-const ADMIN_HEADER = "Authorization";
-const validMemoryId = value =>
-  typeof value === "string" &&
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 
+const ADMIN_HEADER = "Authorization";
+
+// VALIDACIÓN ESTRICTA DE UUID V4
+const validUUID = value =>
+  typeof value === "string" &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+
+// IDENTIFICADORES DE MEMORIA
+const validMemoryId = validUUID;
+
+// IDENTIFICADORES DE NOTAS
+const validNoteId = validUUID;
+
+// IDENTIFICADORES DE EVALUACIONES
+const validEvaluationId = validUUID;
+
+// IDENTIFICADORES DE APROBACIONES
+const validApprovalId = validUUID;
+
+// CLAVES DE ALMACENAMIENTO
 const memoryKey = id => `v1:${id}:notes`;
 const evaluationKey = id => `v1:${id}:evaluations`;
+
 // ========================================
 // SEGURIDAD ADMINISTRATIVA NOVA CORE 0.8.0
 // ========================================
@@ -411,7 +428,7 @@ export default {
       }
     }
 
-// ========================================
+
 // ADMINISTRACIÓN: INICIAR SESIÓN
 // ========================================
 
@@ -432,7 +449,40 @@ if (
   }
 
   try {
-    const body = await request.json();
+    // VALIDAR TAMAÑO DEL CUERPO
+    const rawBody = await request.text();
+
+    if (
+      new TextEncoder().encode(rawBody).length > 2048
+    ) {
+      return json({
+        success: false,
+        error: "La solicitud supera el tamaño permitido."
+      }, 413);
+    }
+
+    // VALIDAR JSON
+    let body;
+
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      return json({
+        success: false,
+        error: "La solicitud contiene JSON inválido."
+      }, 400);
+    }
+
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body)
+    ) {
+      return json({
+        success: false,
+        error: "Formato de solicitud inválido."
+      }, 400);
+    }
 
     const password =
       typeof body.password === "string"
@@ -456,73 +506,86 @@ if (
       role = "admin2";
     }
 
+    // REGISTRAR INTENTO DENEGADO
     if (!role) {
-  try {
-    await recordSecurityEvent(env, {
-      actor: "unauthenticated",
-      action: "admin_login",
-      resource: "admin_session",
-      outcome: "denied",
-      reason: "invalid_credentials"
-    });
-  } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
-}
+      try {
+        await recordSecurityEvent(env, {
+          actor: "unauthenticated",
+          action: "admin_login",
+          resource: "admin_session",
+          outcome: "denied",
+          reason: "invalid_credentials"
+        });
+      } catch (error) {
+        console.error("SECURITY AUDIT ERROR:", {
+          message: safeError(error?.message, [
+            env.NOVA_ADMIN_KEY,
+            env.NOVA_ADMIN2_KEY,
+            env.NOVA_SESSION_SECRET,
+            env.TAVILY_API_KEY
+          ])
+        });
+      }
 
-  return json({
-    success: false,
-    error: "Credenciales incorrectas."
-  }, 401);
+      return json({
+        success: false,
+        error: "Credenciales incorrectas."
+      }, 401);
     }
 
+    // CREAR SESIÓN ADMINISTRATIVA
     const session = await createAdminSession(role, env);
 
-try {
-  await recordSecurityEvent(env, {
-    actor: role,
-    action: "admin_login",
-    resource: "admin_session",
-    outcome: "allowed"
-  });
-} catch (error) {
-  try {
-    const digest = await sessionDigest(session.token, env);
+    // REGISTRAR INICIO DE SESIÓN
+    try {
+      await recordSecurityEvent(env, {
+        actor: role,
+        action: "admin_login",
+        resource: "admin_session",
+        outcome: "allowed"
+      });
+    } catch (error) {
+      try {
+        const digest = await sessionDigest(
+          session.token,
+          env
+        );
 
-    await env.MEMORY.delete(
-      `v1:admin:sessions:${digest}`
-    );
-  } catch (cleanupError) {
-    console.error("ADMIN LOGIN SESSION CLEANUP ERROR:", {
-      message: safeError(cleanupError?.message, [
-        env.NOVA_ADMIN_KEY,
-        env.NOVA_ADMIN2_KEY,
-        env.NOVA_SESSION_SECRET,
-        env.TAVILY_API_KEY
-      ])
-    });
-  }
+        await env.MEMORY.delete(
+          `v1:admin:sessions:${digest}`
+        );
+      } catch (cleanupError) {
+        console.error(
+          "ADMIN LOGIN SESSION CLEANUP ERROR:",
+          {
+            message: safeError(
+              cleanupError?.message,
+              [
+                env.NOVA_ADMIN_KEY,
+                env.NOVA_ADMIN2_KEY,
+                env.NOVA_SESSION_SECRET,
+                env.TAVILY_API_KEY
+              ]
+            )
+          }
+        );
+      }
 
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
+      console.error("SECURITY AUDIT ERROR:", {
+        message: safeError(error?.message, [
+          env.NOVA_ADMIN_KEY,
+          env.NOVA_ADMIN2_KEY,
+          env.NOVA_SESSION_SECRET,
+          env.TAVILY_API_KEY
+        ])
+      });
 
-  return json({
-    success: false,
-    error: "No se pudo registrar el inicio de sesión."
-  }, 503);
-}
+      return json({
+        success: false,
+        error: "No se pudo registrar el inicio de sesión."
+      }, 503);
+    }
+
     return json({
       success: true,
       authenticated: true,
@@ -536,11 +599,11 @@ try {
     console.error(
       "ADMIN LOGIN ERROR:",
       safeError(error?.message, [
-  env.NOVA_ADMIN_KEY,
-  env.NOVA_ADMIN2_KEY,
-  env.NOVA_SESSION_SECRET,
-  env.TAVILY_API_KEY
-])
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
     );
 
     return json({
@@ -549,7 +612,9 @@ try {
     }, 500);
   }
 }
-    // ========================================
+
+    
+// ========================================
 // ADMINISTRACIÓN: CONSULTAR SESIÓN
 // ========================================
 
@@ -560,7 +625,25 @@ if (
   try {
     const session = await getAdminSession(request, env);
 
-    if (!session) {
+    if (
+      !session ||
+      !["owner", "admin2"].includes(session.role)
+    ) {
+      return json({
+        success: false,
+        authenticated: false,
+        error: "Sesión inválida o caducada."
+      }, 401);
+    }
+
+    // VALIDAR FECHA DE EXPIRACIÓN
+    const expirationDate = new Date(session.expiresAt);
+    const expirationTime = expirationDate.getTime();
+
+    if (
+      !Number.isFinite(expirationTime) ||
+      expirationTime <= Date.now()
+    ) {
       return json({
         success: false,
         authenticated: false,
@@ -573,108 +656,19 @@ if (
       authenticated: true,
       role: session.role,
       permissions: {
-        
         reviewEvaluations: session.role === "owner",
         manageAdministrators: session.role === "owner",
         deleteMemory: session.role === "owner",
         deleteEvaluations: session.role === "owner"
       },
-      expires_at: new Date(
-        session.expiresAt
-      ).toISOString()
-    });
-  } catch (error) {
-  const serviceUnavailable =
-    error?.code === "SESSION_SERVICE_UNAVAILABLE";
-
-  return json({
-    success: false,
-    authenticated: false,
-    error: serviceUnavailable
-      ? "Servicio de sesiones no disponible."
-      : "No se pudo consultar la sesión."
-  }, serviceUnavailable ? 503 : 500);
-  }
- }
-  
-    // ========================================
-// ADMINISTRACIÓN: CERRAR SESIÓN
-// ========================================
-
-if (
-  request.method === "POST" &&
-  url.pathname === "/api/admin/logout"
-) {
-  if (!env.MEMORY || !env.NOVA_SESSION_SECRET) {
-    return json({
-      success: false,
-      error: "Servicio de sesiones no disponible."
-    }, 503);
-  }
-
-  try {
-    const authorization =
-      request.headers.get(ADMIN_HEADER) || "";
-
-    if (!authorization.startsWith("Bearer ")) {
-      return json({
-        success: false,
-        error: "No existe una sesión válida."
-      }, 401);
-    }
-
-    const token = authorization.slice(7);
-
-    if (!/^[0-9a-f]{64}$/i.test(token)) {
-      return json({
-        success: false,
-        error: "Token de sesión inválido."
-      }, 401);
-    }
-
-        const session = await getAdminSession(request, env);
-
-    if (!session) {
-      return json({
-        success: false,
-        error: "No existe una sesión válida."
-      }, 401);
-    }
-
-    try {
-      await recordSecurityEvent(env, {
-        actor: session.role,
-        action: "admin_logout",
-        resource: "admin_session",
-        outcome: "allowed"
-      });
-    } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
-    }
-
-    const digest = await sessionDigest(token, env);
-
-    await env.MEMORY.delete(
-      `v1:admin:sessions:${digest}`
-    );
-    return json({
-      success: true,
-      authenticated: false,
-      message: "Sesión cerrada correctamente."
+      expires_at: expirationDate.toISOString()
     });
 
   } catch (error) {
     const serviceUnavailable =
       error?.code === "SESSION_SERVICE_UNAVAILABLE";
 
-    console.error("ADMIN LOGOUT ERROR:", {
+    console.error("ADMIN SESSION ERROR:", {
       message: safeError(error?.message, [
         env.NOVA_ADMIN_KEY,
         env.NOVA_ADMIN2_KEY,
@@ -685,13 +679,115 @@ if (
 
     return json({
       success: false,
+      authenticated: false,
       error: serviceUnavailable
         ? "Servicio de sesiones no disponible."
-        : "No se pudo cerrar la sesión."
+        : "No se pudo consultar la sesión."
     }, serviceUnavailable ? 503 : 500);
   }
 }
 
+
+    // ========================================
+    // ADMINISTRACIÓN: CERRAR SESIÓN
+    // ========================================
+
+    if (
+      request.method === "POST" &&
+      url.pathname === "/api/admin/logout"
+    ) {
+      if (!env.MEMORY || !env.NOVA_SESSION_SECRET) {
+        return json({
+          success: false,
+          error: "Servicio de sesiones no disponible."
+        }, 503);
+      }
+
+      try {
+        const authorization =
+          request.headers.get(ADMIN_HEADER) || "";
+
+        if (!authorization.startsWith("Bearer ")) {
+          return json({
+            success: false,
+            error: "No existe una sesión válida."
+          }, 401);
+        }
+
+        const token = authorization.slice(7);
+
+        if (!/^[0-9a-f]{64}$/i.test(token)) {
+          return json({
+            success: false,
+            error: "Token de sesión inválido."
+          }, 401);
+        }
+
+        const session = await getAdminSession(request, env);
+
+        if (
+          !session ||
+          !["owner", "admin2"].includes(session.role)
+        ) {
+          return json({
+            success: false,
+            error: "No existe una sesión válida."
+          }, 401);
+        }
+
+        // REGISTRAR CIERRE DE SESIÓN
+        try {
+          await recordSecurityEvent(env, {
+            actor: session.role,
+            action: "admin_logout",
+            resource: "admin_session",
+            outcome: "allowed"
+          });
+        } catch (error) {
+          console.error("SECURITY AUDIT ERROR:", {
+            message: safeError(error?.message, [
+              env.NOVA_ADMIN_KEY,
+              env.NOVA_ADMIN2_KEY,
+              env.NOVA_SESSION_SECRET,
+              env.TAVILY_API_KEY
+            ])
+          });
+        }
+
+        // REVOCAR SESIÓN
+        const digest = await sessionDigest(token, env);
+
+        await env.MEMORY.delete(
+          `v1:admin:sessions:${digest}`
+        );
+
+        return json({
+          success: true,
+          authenticated: false,
+          message: "Sesión cerrada correctamente."
+        });
+
+      } catch (error) {
+        const serviceUnavailable =
+          error?.code === "SESSION_SERVICE_UNAVAILABLE";
+
+        console.error("ADMIN LOGOUT ERROR:", {
+          message: safeError(error?.message, [
+            env.NOVA_ADMIN_KEY,
+            env.NOVA_ADMIN2_KEY,
+            env.NOVA_SESSION_SECRET,
+            env.TAVILY_API_KEY
+          ])
+        });
+
+        return json({
+          success: false,
+          error: serviceUnavailable
+            ? "Servicio de sesiones no disponible."
+            : "No se pudo cerrar la sesión."
+        }, serviceUnavailable ? 503 : 500);
+      }
+    }
 
 // ESTADO DEL SISTEMA
     if (
@@ -710,9 +806,9 @@ if (
       });
     }
 
-    // MEMORIA: CONSULTAR NOTAS
+ // MEMORIA: CONSULTAR NOTAS
 if (request.method === "GET" && url.pathname === "/api/memory") {
-  
+
   let session;
 
   try {
@@ -732,59 +828,33 @@ if (request.method === "GET" && url.pathname === "/api/memory") {
       error: "Servicio de sesiones no disponible."
     }, 503);
   }
-  
-  if (!session) {
-    
+
+  if (!session || session.role !== "owner") {
     try {
       await recordSecurityEvent(env, {
-        actor: "unauthenticated",
+        actor: session ? session.role : "unauthenticated",
         action: "read_memory",
         resource: "memory",
         outcome: "denied",
-        reason: "missing_or_invalid_session"
-      });
-    } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
-    }
-
-    return json({
-      success: false,
-      error: "Se requiere iniciar sesión para consultar la memoria."
-    }, 401);
-  }
-
-  if (session.role !== "owner") {
-    
-    try {
-      await recordSecurityEvent(env, {
-        actor: session.role,
-        action: "read_memory",
-        resource: "memory",
-        outcome: "denied",
-        reason: "owner_required"
+        reason: session ? "owner_required" : "missing_or_invalid_session"
       });
     } catch (error) {
       console.error("SECURITY AUDIT ERROR:", {
-  message: safeError(error?.message, [
-    env.NOVA_ADMIN_KEY,
-    env.NOVA_ADMIN2_KEY,
-    env.NOVA_SESSION_SECRET,
-    env.TAVILY_API_KEY
-  ])
-});
+        message: safeError(error?.message, [
+          env.NOVA_ADMIN_KEY,
+          env.NOVA_ADMIN2_KEY,
+          env.NOVA_SESSION_SECRET,
+          env.TAVILY_API_KEY
+        ])
+      });
     }
 
     return json({
       success: false,
-      error: "Acceso reservado al administrador principal."
-    }, 403);
+      error: session
+        ? "Acceso reservado al administrador principal."
+        : "Se requiere iniciar sesión para consultar la memoria."
+    }, session ? 403 : 401);
   }
 
   if (!env.MEMORY) {
@@ -802,7 +872,22 @@ if (request.method === "GET" && url.pathname === "/api/memory") {
       error: "Identificador inválido."
     }, 400);
   }
+
   try {
+    const notes = await env.MEMORY.get(memoryKey(id), "json") || [];
+
+    if (
+      !Array.isArray(notes) ||
+      !notes.every(note =>
+        note &&
+        typeof note === "object" &&
+        !Array.isArray(note) &&
+        typeof note.id === "string"
+      )
+    ) {
+      throw new Error("INVALID_MEMORY_STRUCTURE");
+    }
+
     await recordSecurityEvent(env, {
       actor: "owner",
       action: "read_memory",
@@ -810,55 +895,33 @@ if (request.method === "GET" && url.pathname === "/api/memory") {
       resource_id: id,
       outcome: "allowed"
     });
-} catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
 
-  return json({
-    success: false,
-    error: "No se pudo registrar la auditoría. Consulta bloqueada."
-  }, 503);
-  }
+    return json({
+      success: true,
+      notes
+    });
 
-  try {
-    const notes = await env.MEMORY.get(
-      memoryKey(id),
-      "json"
-    ) || [];
-
-    return json({ success: true, notes });
   } catch (error) {
     console.error("MEMORY READ ERROR:", {
-  message: safeError(error?.message, [
-    env.NOVA_ADMIN_KEY,
-    env.NOVA_ADMIN2_KEY,
-    env.NOVA_SESSION_SECRET,
-    env.TAVILY_API_KEY
-  ])
-});
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
 
     return json({
       success: false,
-      error: "No se pudo consultar la memoria.",
-      detail: safeError(error?.message, [
-  env.NOVA_ADMIN_KEY,
-  env.NOVA_ADMIN2_KEY,
-  env.NOVA_SESSION_SECRET,
-  env.TAVILY_API_KEY
-])
-    }, 500);
+      error: "No se pudo consultar la memoria o registrar su auditoría."
+    }, 503);
   }
 }
 
-    // MEMORIA: GUARDAR NOTA
+
+// MEMORIA: GUARDAR NOTA
 if (request.method === "POST" && url.pathname === "/api/memory") {
-  
+
   let session;
 
   try {
@@ -878,58 +941,33 @@ if (request.method === "POST" && url.pathname === "/api/memory") {
       error: "Servicio de sesiones no disponible."
     }, 503);
   }
-  
 
-  if (!session) {
+  if (!session || session.role !== "owner") {
     try {
       await recordSecurityEvent(env, {
-        actor: "unauthenticated",
+        actor: session ? session.role : "unauthenticated",
         action: "save_memory",
         resource: "memory",
         outcome: "denied",
-        reason: "missing_or_invalid_session"
+        reason: session ? "owner_required" : "missing_or_invalid_session"
       });
     } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
+      console.error("SECURITY AUDIT ERROR:", {
+        message: safeError(error?.message, [
+          env.NOVA_ADMIN_KEY,
+          env.NOVA_ADMIN2_KEY,
+          env.NOVA_SESSION_SECRET,
+          env.TAVILY_API_KEY
+        ])
+      });
     }
 
     return json({
       success: false,
-      error: "Se requiere iniciar sesión para guardar recuerdos."
-    }, 401);
-  }
-
-  if (session.role !== "owner") {
-    try {
-      await recordSecurityEvent(env, {
-        actor: session.role,
-        action: "save_memory",
-        resource: "memory",
-        outcome: "denied",
-        reason: "owner_required"
-      });
-    } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
-    }
-
-    return json({
-      success: false,
-      error: "Solo el administrador principal puede guardar recuerdos."
-    }, 403);
+      error: session
+        ? "Solo el administrador principal puede guardar recuerdos."
+        : "Se requiere iniciar sesión para guardar recuerdos."
+    }, session ? 403 : 401);
   }
 
   if (!env.MEMORY) {
@@ -939,54 +977,80 @@ if (request.method === "POST" && url.pathname === "/api/memory") {
     }, 503);
   }
 
-    try {
-    const body = await request.json();
-    const id = body.memory_id;
-    const note = typeof body.text === "string"
-      ? body.text.trim()
-      : "";
+  let body;
 
-    if (!validMemoryId(id)) {
+  try {
+    const rawBody = await request.text();
+
+    if (new TextEncoder().encode(rawBody).length > 16384) {
       return json({
         success: false,
-        error: "Identificador inválido."
+        error: "La solicitud supera el tamaño permitido."
+      }, 413);
+    }
+
+    body = JSON.parse(rawBody);
+
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body)
+    ) {
+      return json({
+        success: false,
+        error: "Formato de solicitud inválido."
       }, 400);
     }
 
-    if (!note || note.length > 2000) {
-      return json({
-        success: false,
-        error: "La nota debe tener entre 1 y 2000 caracteres."
-      }, 400);
-    }
+  } catch (error) {
+    return json({
+      success: false,
+      error: "El contenido JSON no es válido."
+    }, 400);
+  }
 
+  const id = body.memory_id;
+  const note = typeof body.text === "string"
+    ? body.text.trim()
+    : "";
+
+  if (!validMemoryId(id)) {
+    return json({
+      success: false,
+      error: "Identificador inválido."
+    }, 400);
+  }
+
+  if (!note || note.length > 2000) {
+    return json({
+      success: false,
+      error: "La nota debe tener entre 1 y 2000 caracteres."
+    }, 400);
+  }
+
+  try {
     const key = memoryKey(id);
+    const notes = await env.MEMORY.get(key, "json") || [];
 
-    try {
-      await recordSecurityEvent(env, {
-        actor: "owner",
-        action: "save_memory",
-        resource: "memory",
-        resource_id: id,
-        outcome: "allowed"
-      });
-    } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
-
-  return json({
-    success: false,
-    error: "No se pudo registrar la auditoría. Guardado bloqueado."
-  }, 503);
+    if (
+      !Array.isArray(notes) ||
+      !notes.every(item =>
+        item &&
+        typeof item === "object" &&
+        !Array.isArray(item) &&
+        typeof item.id === "string"
+      )
+    ) {
+      throw new Error("INVALID_MEMORY_STRUCTURE");
     }
 
-    const notes = await env.MEMORY.get(key, "json") || [];
+    await recordSecurityEvent(env, {
+      actor: "owner",
+      action: "save_memory",
+      resource: "memory",
+      resource_id: id,
+      outcome: "attempted"
+    });
 
     const entry = {
       id: crypto.randomUUID(),
@@ -994,12 +1058,32 @@ if (request.method === "POST" && url.pathname === "/api/memory") {
       date: new Date().toISOString()
     };
 
-    notes.unshift(entry);
+    const updated = [entry, ...notes].slice(0, 100);
 
     await env.MEMORY.put(
       key,
-      JSON.stringify(notes.slice(0, 100))
+      JSON.stringify(updated)
     );
+
+    try {
+      await recordSecurityEvent(env, {
+        actor: "owner",
+        action: "save_memory",
+        resource: "memory",
+        resource_id: id,
+        note_id: entry.id,
+        outcome: "allowed"
+      });
+    } catch (auditError) {
+      console.error("MEMORY SAVE AUDIT ERROR:", {
+        message: safeError(auditError?.message, [
+          env.NOVA_ADMIN_KEY,
+          env.NOVA_ADMIN2_KEY,
+          env.NOVA_SESSION_SECRET,
+          env.TAVILY_API_KEY
+        ])
+      });
+    }
 
     return json({
       success: true,
@@ -1008,30 +1092,25 @@ if (request.method === "POST" && url.pathname === "/api/memory") {
 
   } catch (error) {
     console.error("MEMORY WRITE ERROR:", {
-  message: safeError(error?.message, [
-    env.NOVA_ADMIN_KEY,
-    env.NOVA_ADMIN2_KEY,
-    env.NOVA_SESSION_SECRET,
-    env.TAVILY_API_KEY
-  ])
-});
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
 
     return json({
       success: false,
-      error: "No se pudo guardar la nota.",
-      detail: safeError(error?.message, [
-  env.NOVA_ADMIN_KEY,
-  env.NOVA_ADMIN2_KEY,
-  env.NOVA_SESSION_SECRET,
-  env.TAVILY_API_KEY
-])
-  }, 500);
- }
+      error: "No se pudo guardar la nota."
+    }, 500);
+  }
 }
+
 
 // MEMORIA: ELIMINAR NOTA
 if (request.method === "DELETE" && url.pathname === "/api/memory") {
-  
+
   let session;
 
   try {
@@ -1051,7 +1130,6 @@ if (request.method === "DELETE" && url.pathname === "/api/memory") {
       error: "Servicio de sesiones no disponible."
     }, 503);
   }
-  
 
   if (!session || session.role !== "owner") {
     try {
@@ -1063,14 +1141,14 @@ if (request.method === "DELETE" && url.pathname === "/api/memory") {
         reason: session ? "owner_required" : "missing_or_invalid_session"
       });
     } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
+      console.error("SECURITY AUDIT ERROR:", {
+        message: safeError(error?.message, [
+          env.NOVA_ADMIN_KEY,
+          env.NOVA_ADMIN2_KEY,
+          env.NOVA_SESSION_SECRET,
+          env.TAVILY_API_KEY
+        ])
+      });
     }
 
     return json({
@@ -1089,7 +1167,12 @@ if (request.method === "DELETE" && url.pathname === "/api/memory") {
   const id = url.searchParams.get("memory_id");
   const noteId = url.searchParams.get("note_id");
 
-  if (!validMemoryId(id) || !noteId) {
+  if (
+    !validMemoryId(id) ||
+    typeof noteId !== "string" ||
+    noteId.length < 1 ||
+    noteId.length > 100
+  ) {
     return json({
       success: false,
       error: "Datos de eliminación inválidos."
@@ -1097,81 +1180,110 @@ if (request.method === "DELETE" && url.pathname === "/api/memory") {
   }
 
   try {
-  const key = memoryKey(id);
+    const key = memoryKey(id);
+    const notes = await env.MEMORY.get(key, "json") || [];
 
-  try {
+    if (
+      !Array.isArray(notes) ||
+      !notes.every(note =>
+        note &&
+        typeof note === "object" &&
+        !Array.isArray(note) &&
+        typeof note.id === "string"
+      )
+    ) {
+      throw new Error("INVALID_MEMORY_STRUCTURE");
+    }
+
+    const updated = notes.filter(note => note.id !== noteId);
+
+    if (updated.length === notes.length) {
+      return json({
+        success: false,
+        error: "No se encontró el recuerdo."
+      }, 404);
+    }
+
     await recordSecurityEvent(env, {
       actor: "owner",
       action: "delete_memory",
       resource: "memory",
       resource_id: id,
       note_id: noteId,
-      outcome: "allowed"
+      outcome: "attempted"
     });
-} catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
 
-  return json({
-    success: false,
-    error: "No se pudo registrar la auditoría. Eliminación bloqueada."
-  }, 503);
-  }
+    await env.MEMORY.put(
+      key,
+      JSON.stringify(updated)
+    );
 
-  const notes = await env.MEMORY.get(key, "json") || [];
-
-  const updated = notes.filter(note => note.id !== noteId);
-
-  if (updated.length === notes.length) {
-    return json({
-      success: false,
-      error: "No se encontró el recuerdo."
-    }, 404);
-  }
-  
-await env.MEMORY.put(key, JSON.stringify(updated));
+    try {
+      await recordSecurityEvent(env, {
+        actor: "owner",
+        action: "delete_memory",
+        resource: "memory",
+        resource_id: id,
+        note_id: noteId,
+        outcome: "allowed"
+      });
+    } catch (auditError) {
+      console.error("MEMORY DELETE AUDIT ERROR:", {
+        message: safeError(auditError?.message, [
+          env.NOVA_ADMIN_KEY,
+          env.NOVA_ADMIN2_KEY,
+          env.NOVA_SESSION_SECRET,
+          env.TAVILY_API_KEY
+        ])
+      });
+    }
 
     return json({
       success: true,
       notes: updated
     });
+
   } catch (error) {
     console.error("MEMORY DELETE ERROR:", {
-  message: safeError(error?.message, [
-    env.NOVA_ADMIN_KEY,
-    env.NOVA_ADMIN2_KEY,
-    env.NOVA_SESSION_SECRET,
-    env.TAVILY_API_KEY
-  ])
-});
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
 
     return json({
       success: false,
-      error: "No se pudo eliminar el recuerdo.",
-      detail: safeError(error?.message, [
-  env.NOVA_ADMIN_KEY,
-  env.NOVA_ADMIN2_KEY,
-  env.NOVA_SESSION_SECRET,
-  env.TAVILY_API_KEY
-])
+      error: "No se pudo eliminar el recuerdo."
     }, 500);
   }
 }
+
+    
 // NOVA CORE 0.7.0
+
 // MEMORIA DE EVALUACIONES
+
+// VALIDAR ESTRUCTURA DE EVALUACIONES
+const isValidEvaluationList = value =>
+  Array.isArray(value) &&
+  value.every(item =>
+    item &&
+    typeof item === "object" &&
+    !Array.isArray(item) &&
+    typeof item.id === "string" &&
+    typeof item.title === "string" &&
+    typeof item.evaluation === "string" &&
+    typeof item.date === "string" &&
+    typeof item.state === "string"
+  );
 
 // CONSULTAR EVALUACIONES
 if (
   request.method === "GET" &&
   url.pathname === "/api/evaluations"
 ) {
-  
   let session;
 
   try {
@@ -1191,57 +1303,33 @@ if (
       error: "Servicio de sesiones no disponible."
     }, 503);
   }
-  
-  if (!session) {
+
+  if (!session || session.role !== "owner") {
     try {
       await recordSecurityEvent(env, {
-        actor: "unauthenticated",
+        actor: session ? session.role : "unauthenticated",
         action: "read_evaluations",
         resource: "evaluations",
         outcome: "denied",
-        reason: "missing_or_invalid_session"
+        reason: session
+          ? "owner_required"
+          : "missing_or_invalid_session"
       });
     } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
+      console.error("SECURITY AUDIT ERROR:", {
+        message: safeError(error?.message, [
+          env.NOVA_ADMIN_KEY,
+          env.NOVA_ADMIN2_KEY,
+          env.NOVA_SESSION_SECRET,
+          env.TAVILY_API_KEY
+        ])
+      });
     }
 
     return json({
       success: false,
-      error: "Se requiere iniciar sesión para consultar evaluaciones."
-    }, 401);
-  }
-
-  if (session.role !== "owner") {
-    try {
-      await recordSecurityEvent(env, {
-        actor: session.role,
-        action: "read_evaluations",
-        resource: "evaluations",
-        outcome: "denied",
-        reason: "owner_required"
-      });
-    } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
-}
-
-return json({
-  success: false,
-  error: "Acceso a evaluaciones reservado al administrador principal."
-}, 403);
+      error: "Acceso a evaluaciones reservado al administrador principal."
+    }, session ? 403 : 401);
   }
 
   if (!env.MEMORY) {
@@ -1260,7 +1348,25 @@ return json({
     }, 400);
   }
 
-    try {
+  try {
+    const evaluations = await env.MEMORY.get(
+      evaluationKey(id),
+      "json"
+    );
+
+    const result = evaluations === null ? [] : evaluations;
+
+    if (!isValidEvaluationList(result)) {
+      console.error("EVALUATION DATA INVALID:", {
+        memory_id: id
+      });
+
+      return json({
+        success: false,
+        error: "Los datos de evaluaciones no tienen un formato válido."
+      }, 500);
+    }
+
     await recordSecurityEvent(env, {
       actor: "owner",
       action: "read_evaluations",
@@ -1268,54 +1374,34 @@ return json({
       resource_id: id,
       outcome: "allowed"
     });
-  } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
-
-    return json({
-      success: false,
-      error: "No se pudo registrar la auditoría. Consulta bloqueada."
-    }, 503);
-  }
-
-  try {
-    const evaluations = await env.MEMORY.get(
-      evaluationKey(id),
-      "json"
-    ) || [];
 
     return json({
       success: true,
-      evaluations
+      evaluations: result
     });
 
   } catch (error) {
     console.error("EVALUATION READ ERROR:", {
-  message: safeError(error?.message, [
-    env.NOVA_ADMIN_KEY,
-    env.NOVA_ADMIN2_KEY,
-    env.NOVA_SESSION_SECRET,
-    env.TAVILY_API_KEY
-  ])
-});
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
+
     return json({
       success: false,
       error: "No se pudieron consultar las evaluaciones."
-    }, 500);
+    }, 503);
   }
 }
+
 // GUARDAR EVALUACIÓN
 if (
   request.method === "POST" &&
   url.pathname === "/api/evaluations"
 ) {
-  
   let session;
 
   try {
@@ -1335,57 +1421,33 @@ if (
       error: "Servicio de sesiones no disponible."
     }, 503);
   }
-  
-  if (!session) {
+
+  if (!session || session.role !== "owner") {
     try {
       await recordSecurityEvent(env, {
-        actor: "unauthenticated",
+        actor: session ? session.role : "unauthenticated",
         action: "save_evaluation",
         resource: "evaluations",
         outcome: "denied",
-        reason: "missing_or_invalid_session"
+        reason: session
+          ? "owner_required"
+          : "missing_or_invalid_session"
       });
     } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
-    }
-
-    return json({
-      success: false,
-      error: "Se requiere iniciar sesión para guardar evaluaciones."
-    }, 401);
-  }
-
-  if (session.role !== "owner") {
-    try {
-      await recordSecurityEvent(env, {
-        actor: session.role,
-        action: "save_evaluation",
-        resource: "evaluations",
-        outcome: "denied",
-        reason: "owner_required"
+      console.error("SECURITY AUDIT ERROR:", {
+        message: safeError(error?.message, [
+          env.NOVA_ADMIN_KEY,
+          env.NOVA_ADMIN2_KEY,
+          env.NOVA_SESSION_SECRET,
+          env.TAVILY_API_KEY
+        ])
       });
-    } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
     }
 
     return json({
       success: false,
       error: "Solo el administrador principal puede guardar evaluaciones."
-    }, 403);
+    }, session ? 403 : 401);
   }
 
   if (!env.MEMORY) {
@@ -1396,9 +1458,55 @@ if (
   }
 
   try {
-    const body = await request.json();
+    const contentLength = Number(
+      request.headers.get("content-length") || 0
+    );
+
+    if (
+      Number.isFinite(contentLength) &&
+      contentLength > 48 * 1024
+    ) {
+      return json({
+        success: false,
+        error: "El contenido supera el tamaño permitido."
+      }, 413);
+    }
+
+    const rawBody = await request.text();
+
+    if (
+      new TextEncoder().encode(rawBody).length > 48 * 1024
+    ) {
+      return json({
+        success: false,
+        error: "El contenido supera el tamaño permitido."
+      }, 413);
+    }
+
+    let body;
+
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      return json({
+        success: false,
+        error: "El contenido JSON no es válido."
+      }, 400);
+    }
+
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body)
+    ) {
+      return json({
+        success: false,
+        error: "Los datos enviados no son válidos."
+      }, 400);
+    }
 
     const id = body.memory_id;
+
     const title = typeof body.title === "string"
       ? body.title.trim()
       : "";
@@ -1425,36 +1533,27 @@ if (
         error: "Título o evaluación inválidos."
       }, 400);
     }
+
     const key = evaluationKey(id);
 
-    try {
-      await recordSecurityEvent(env, {
-        actor: "owner",
-        action: "save_evaluation",
-        resource: "evaluations",
-        resource_id: id,
-        outcome: "allowed"
-      });
-    } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
+    const current = await env.MEMORY.get(key, "json");
 
-  return json({
-    success: false,
-    error: "No se pudo registrar la auditoría. Guardado bloqueado."
-  }, 503);
+    const evaluations = current === null ? [] : current;
+
+    if (!isValidEvaluationList(evaluations)) {
+      return json({
+        success: false,
+        error: "Los datos de evaluaciones no tienen un formato válido."
+      }, 500);
     }
 
-    const evaluations = await env.MEMORY.get(
-      key,
-      "json"
-    ) || [];
+    await recordSecurityEvent(env, {
+      actor: "owner",
+      action: "save_evaluation",
+      resource: "evaluations",
+      resource_id: id,
+      outcome: "attempted"
+    });
 
     const entry = {
       id: crypto.randomUUID(),
@@ -1464,38 +1563,58 @@ if (
       state: "Pendiente de revisión humana"
     };
 
-    evaluations.unshift(entry);
+    const updated = [
+      entry,
+      ...evaluations
+    ].slice(0, 100);
+
     await env.MEMORY.put(
       key,
-      JSON.stringify(evaluations.slice(0, 100))
+      JSON.stringify(updated)
     );
+
+    try {
+      await recordSecurityEvent(env, {
+        actor: "owner",
+        action: "save_evaluation",
+        resource: "evaluations",
+        resource_id: id,
+        evaluation_id: entry.id,
+        outcome: "allowed"
+      });
+    } catch (auditError) {
+      console.error("EVALUATION SUCCESS AUDIT ERROR:", {
+        message: safeError(auditError?.message, [
+          env.NOVA_ADMIN_KEY,
+          env.NOVA_ADMIN2_KEY,
+          env.NOVA_SESSION_SECRET,
+          env.TAVILY_API_KEY
+        ])
+      });
+    }
+
     return json({
       success: true,
       evaluation: entry
     });
 
-} catch (error) {
-  console.error("EVALUATION WRITE ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
+  } catch (error) {
+    console.error("EVALUATION WRITE ERROR:", {
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
 
-  return json({
-    success: false,
-    error: "No se pudo guardar la evaluación.",
-    detail: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
+    return json({
+      success: false,
+      error: "No se pudo guardar la evaluación."
     }, 500);
   }
 }
+
 // ELIMINAR EVALUACIÓN
 if (
   request.method === "DELETE" &&
@@ -1528,17 +1647,19 @@ if (
         action: "delete_evaluation",
         resource: "evaluations",
         outcome: "denied",
-        reason: session ? "owner_required" : "missing_or_invalid_session"
+        reason: session
+          ? "owner_required"
+          : "missing_or_invalid_session"
       });
     } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
+      console.error("SECURITY AUDIT ERROR:", {
+        message: safeError(error?.message, [
+          env.NOVA_ADMIN_KEY,
+          env.NOVA_ADMIN2_KEY,
+          env.NOVA_SESSION_SECRET,
+          env.TAVILY_API_KEY
+        ])
+      });
     }
 
     return json({
@@ -1557,7 +1678,12 @@ if (
   const id = url.searchParams.get("memory_id");
   const evaluationId = url.searchParams.get("evaluation_id");
 
-  if (!validMemoryId(id) || !evaluationId) {
+  if (
+    !validMemoryId(id) ||
+    typeof evaluationId !== "string" ||
+    evaluationId.length < 1 ||
+    evaluationId.length > 100
+  ) {
     return json({
       success: false,
       error: "Datos de eliminación inválidos."
@@ -1565,37 +1691,18 @@ if (
   }
 
   try {
-        const key = evaluationKey(id);
+    const key = evaluationKey(id);
 
-    try {
-      await recordSecurityEvent(env, {
-        actor: "owner",
-        action: "delete_evaluation",
-        resource: "evaluations",
-        resource_id: id,
-        evaluation_id: evaluationId,
-        outcome: "allowed"
-      });
-    } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
+    const current = await env.MEMORY.get(key, "json");
 
-  return json({
-    success: false,
-    error: "No se pudo registrar la auditoría. Eliminación bloqueada."
-  }, 503);
+    const evaluations = current === null ? [] : current;
+
+    if (!isValidEvaluationList(evaluations)) {
+      return json({
+        success: false,
+        error: "Los datos de evaluaciones no tienen un formato válido."
+      }, 500);
     }
-
-    const evaluations = await env.MEMORY.get(
-      key,
-      "json"
-    ) || [];
 
     const updated = evaluations.filter(
       item => item.id !== evaluationId
@@ -1607,11 +1714,41 @@ if (
         error: "No se encontró la evaluación."
       }, 404);
     }
-      
+
+    await recordSecurityEvent(env, {
+      actor: "owner",
+      action: "delete_evaluation",
+      resource: "evaluations",
+      resource_id: id,
+      evaluation_id: evaluationId,
+      outcome: "attempted"
+    });
+
     await env.MEMORY.put(
       key,
       JSON.stringify(updated)
     );
+
+    try {
+      await recordSecurityEvent(env, {
+        actor: "owner",
+        action: "delete_evaluation",
+        resource: "evaluations",
+        resource_id: id,
+        evaluation_id: evaluationId,
+        outcome: "allowed"
+      });
+    } catch (auditError) {
+      console.error("EVALUATION SUCCESS AUDIT ERROR:", {
+        message: safeError(auditError?.message, [
+          env.NOVA_ADMIN_KEY,
+          env.NOVA_ADMIN2_KEY,
+          env.NOVA_SESSION_SECRET,
+          env.TAVILY_API_KEY
+        ])
+      });
+    }
+
     return json({
       success: true,
       evaluations: updated
@@ -1619,13 +1756,13 @@ if (
 
   } catch (error) {
     console.error("EVALUATION DELETE ERROR:", {
-  message: safeError(error?.message, [
-    env.NOVA_ADMIN_KEY,
-    env.NOVA_ADMIN2_KEY,
-    env.NOVA_SESSION_SECRET,
-    env.TAVILY_API_KEY
-  ])
-});
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
 
     return json({
       success: false,
@@ -1633,7 +1770,9 @@ if (
     }, 500);
   }
 }
-    // ========================================
+
+    
+// ========================================
 // CONSULTAR HISTORIAL DE AUDITORÍA
 // ========================================
 
@@ -1645,7 +1784,6 @@ if (
 
   try {
     session = await getAdminSession(request, env);
-    
   } catch (error) {
     console.error("SECURITY EVENTS SESSION CHECK ERROR:", {
       message: safeError(error?.message, [
@@ -1661,7 +1799,7 @@ if (
       error: "Servicio de sesiones no disponible."
     }, 503);
   }
-  
+
   if (!session || session.role !== "owner") {
     try {
       await recordSecurityEvent(env, {
@@ -1674,14 +1812,14 @@ if (
           : "missing_or_invalid_session"
       });
     } catch (error) {
-  console.error("SECURITY AUDIT ERROR:", {
-    message: safeError(error?.message, [
-      env.NOVA_ADMIN_KEY,
-      env.NOVA_ADMIN2_KEY,
-      env.NOVA_SESSION_SECRET,
-      env.TAVILY_API_KEY
-    ])
-  });
+      console.error("SECURITY AUDIT ERROR:", {
+        message: safeError(error?.message, [
+          env.NOVA_ADMIN_KEY,
+          env.NOVA_ADMIN2_KEY,
+          env.NOVA_SESSION_SECRET,
+          env.TAVILY_API_KEY
+        ])
+      });
     }
 
     return json({
@@ -1696,6 +1834,7 @@ if (
       error: "Almacenamiento de auditoría no disponible."
     }, 503);
   }
+
   try {
     await recordSecurityEvent(env, {
       actor: "owner",
@@ -1703,51 +1842,120 @@ if (
       resource: "security_events",
       outcome: "allowed"
     });
-    const result = await env.MEMORY.list({
-      prefix: "v1:security:events:",
-      limit: 100
+  } catch (error) {
+    console.error("SECURITY EVENTS AUDIT ERROR:", {
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
     });
 
-    const events = [];
+    return json({
+      success: false,
+      error: "No se pudo registrar la consulta en auditoría."
+    }, 503);
+  }
 
-    for (const item of result.keys) {
-      const event = await env.MEMORY.get(
-        item.name,
-        "json"
+  try {
+    const events = [];
+    let cursor;
+    let listComplete = false;
+    let invalidEvents = 0;
+
+    // LÍMITE DE SEGURIDAD: 10 PÁGINAS DE 100 REGISTROS
+    for (let page = 0; page < 10; page++) {
+      const options = {
+        prefix: "v1:security:events:",
+        limit: 100
+      };
+
+      if (cursor) {
+        options.cursor = cursor;
+      }
+
+      const result = await env.MEMORY.list(options);
+
+      if (
+        !result ||
+        !Array.isArray(result.keys)
+      ) {
+        throw new Error("Invalid audit listing response.");
+      }
+
+      // LECTURA CONCURRENTE DE LOS REGISTROS DE ESTA PÁGINA
+      const pageEvents = await Promise.all(
+        result.keys.map(item =>
+          env.MEMORY.get(item.name, "json")
+        )
       );
 
-      if (event) {
+      for (const event of pageEvents) {
+        if (
+          !event ||
+          typeof event !== "object" ||
+          Array.isArray(event) ||
+          typeof event.timestamp !== "string" ||
+          !Number.isFinite(Date.parse(event.timestamp)) ||
+          typeof event.actor !== "string" ||
+          typeof event.action !== "string" ||
+          typeof event.resource !== "string" ||
+          typeof event.outcome !== "string"
+        ) {
+          invalidEvents++;
+          continue;
+        }
+
         events.push(event);
       }
+
+      if (result.list_complete === true) {
+        listComplete = true;
+        break;
+      }
+
+      if (
+        typeof result.cursor !== "string" ||
+        !result.cursor
+      ) {
+        break;
+      }
+
+      cursor = result.cursor;
     }
 
     events.sort(
       (a, b) =>
-        new Date(b.timestamp).getTime() -
-        new Date(a.timestamp).getTime()
+        Date.parse(b.timestamp) -
+        Date.parse(a.timestamp)
     );
 
     return json({
       success: true,
       total: events.length,
-      events
+      events,
+      has_more: !listComplete,
+      invalid_events: invalidEvents
     });
 
   } catch (error) {
     console.error("SECURITY AUDIT READ ERROR:", {
-  message: safeError(error?.message, [
-    env.NOVA_ADMIN_KEY,
-    env.NOVA_ADMIN2_KEY,
-    env.NOVA_SESSION_SECRET,
-    env.TAVILY_API_KEY
-  ])
-});
+      message: safeError(error?.message, [
+        env.NOVA_ADMIN_KEY,
+        env.NOVA_ADMIN2_KEY,
+        env.NOVA_SESSION_SECRET,
+        env.TAVILY_API_KEY
+      ])
+    });
+
     return json({
       success: false,
       error: "No se pudo consultar el historial de auditoría."
     }, 500);
   }
 }
+
     // CONVERSACIÓN, MEMORIA E INVESTIGACIÓN
     if (request.method === "POST" && url.pathname === "/api/message") {
       if (!env.AI) {
