@@ -3582,7 +3582,7 @@ export class ApprovalsDurableObject {
           approvalResult.toArray();
           console.log("APPROVAL ROWS WRITTEN:", approvalResult.rowsWritten);
 
-          if (approvalResult.rowsWritten !== 1) {
+          if (approvalResult.rowsWritten < 1) {
             throw new Error("Approval insert failed.");
           }
 
@@ -3603,7 +3603,7 @@ export class ApprovalsDurableObject {
           auditResult.toArray();
           console.log("AUDIT ROWS WRITTEN:", auditResult.rowsWritten);
 
-          if (auditResult.rowsWritten !== 1) {
+          if (auditResult.rowsWritten < 1) {
             throw new Error("Approval audit insert failed.");
           }
         });
@@ -3715,7 +3715,7 @@ export class ApprovalsDurableObject {
             approvalId
           );
 
-          if (updateResult.rowsWritten !== 1) {
+          if (updateResult.rowsWritten < 1) {
             throw new Error("Approval update failed.");
           }
 
