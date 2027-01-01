@@ -3579,6 +3579,8 @@ export class ApprovalsDurableObject {
             "admin2",
             timestamp
           );
+          approvalResult.toArray();
+          console.log("APPROVAL ROWS WRITTEN:", approvalResult.rowsWritten);
 
           if (approvalResult.rowsWritten !== 1) {
             throw new Error("Approval insert failed.");
@@ -3598,6 +3600,8 @@ export class ApprovalsDurableObject {
             "created",
             timestamp
           );
+          auditResult.toArray();
+          console.log("AUDIT ROWS WRITTEN:", auditResult.rowsWritten);
 
           if (auditResult.rowsWritten !== 1) {
             throw new Error("Approval audit insert failed.");
