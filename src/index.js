@@ -3734,8 +3734,8 @@ export class ApprovalsDurableObject {
             timestamp
           );
 
-          if (auditResult.rowsWritten !== 1) {
-            throw new Error("Approval audit insert failed.");
+          if (auditResult.rowsWritten < 1) {
+          throw new Error("Approval audit insert failed.");
           }
 
           outcome = "success";
