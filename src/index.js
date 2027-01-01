@@ -398,13 +398,18 @@ export default {
        SEGURIDAD DE ENTRADA
     ======================================== */
 
-    const approvalDecisionMatch = url.pathname.match(
-      /^\/api\/approvals\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\/decision$/i
-    );
+const approvalDecisionMatch = url.pathname.match(
+  /^\/api\/approvals\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\/decision$/i
+);
 
-    const isApprovalRoute =
-      url.pathname === "/api/approvals" ||
-      approvalDecisionMatch !== null;
+const approvalAuditMatch = url.pathname.match(
+  /^\/api\/approvals\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\/audit$/i
+);
+
+const isApprovalRoute =
+  url.pathname === "/api/approvals" ||
+  approvalDecisionMatch !== null ||
+  approvalAuditMatch !== null;
 
     if (isApprovalRoute) {
 
@@ -459,35 +464,71 @@ export default {
         }, 503);
       }
 
-      /* VALIDAR MÉTODO Y PERMISOS */
+/* VALIDAR MÉTODO Y PERMISOS */
 
-      if (
-        request.method === "POST" &&
-        approvalDecisionMatch &&
-        session.role !== "owner"
-      ) {
-        return json({
-          success: false,
-          error: "Solo OWNER puede decidir solicitudes."
-        }, 403);
-      }
+// Las decisiones solo aceptan POST.
+if (
+  approvalDecisionMatch &&
+  request.method !== "POST"
+) {
+  return json({
+    success: false,
+    error: "Método no permitido."
+  }, 405);
+}
 
-      if (
-        request.method === "POST" &&
-        !approvalDecisionMatch &&
-        session.role !== "admin2"
-      ) {
-        return json({
-          success: false,
-          error: "Solo ADMIN2 puede crear solicitudes."
-        }, 403);
-      }
+// La auditoría solo acepta GET.
+if (
+  approvalAuditMatch &&
+  request.method !== "GET"
+) {
+  return json({
+    success: false,
+    error: "Método no permitido."
+  }, 405);
+}
 
+// Solo OWNER puede consultar auditorías.
+if (
+  approvalAuditMatch &&
+  session.role !== "owner"
+) {
+  return json({
+    success: false,
+    error: "Solo OWNER puede consultar la auditoría."
+  }, 403);
+}
+
+// Solo OWNER puede decidir solicitudes.
+if (
+  request.method === "POST" &&
+  approvalDecisionMatch &&
+  session.role !== "owner"
+) {
+  return json({
+    success: false,
+    error: "Solo OWNER puede decidir solicitudes."
+  }, 403);
+}
+
+// Solo ADMIN2 puede crear solicitudes.
+if (
+  request.method === "POST" &&
+  !approvalDecisionMatch &&
+  session.role !== "admin2"
+) {
+  return json({
+    success: false,
+    error: "Solo ADMIN2 puede crear solicitudes."
+  }, 403);
+}
       /* PREPARAR RUTA INTERNA */
 
-      const internalPath = approvalDecisionMatch
-        ? `/requests/${approvalDecisionMatch[1]}/decision`
-        : "/requests";
+const internalPath = approvalDecisionMatch
+  ? `/requests/${approvalDecisionMatch[1]}/decision`
+  : approvalAuditMatch
+  ? `/requests/${approvalAuditMatch[1]}/audit`
+  : "/requests";
 
       const internalHeaders = new Headers({
         "X-NOVA-Actor-Role": session.role
@@ -3414,7 +3455,76 @@ export class ApprovalsDurableObject {
       }
     }
 
-    
+
+    // CONSULTAR AUDITORÍA: SOLO OWNER
+
+    const approvalAuditMatch = url.pathname.match(
+      /^\/requests\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\/audit$/i
+    );
+
+    if (
+      request.method === "GET" &&
+      approvalAuditMatch
+    ) {
+      if (role !== "owner") {
+        return respond({
+          success: false,
+          error: "Solo OWNER puede consultar la auditoría."
+        }, 403);
+      }
+
+      const approvalId = approvalAuditMatch[1];
+
+      if (!validUUID(approvalId)) {
+        return respond({
+          success: false,
+          error: "Identificador de solicitud inválido."
+        }, 400);
+      }
+
+      try {
+        const approvalResult = sql.exec(
+          "SELECT id FROM approvals WHERE id = ?",
+          approvalId
+        ).toArray();
+
+        if (approvalResult.length === 0) {
+          return respond({
+            success: false,
+            error: "Solicitud no encontrada."
+          }, 404);
+        }
+
+        const auditEvents = sql.exec(
+          `SELECT
+             id,
+             approval_id,
+             actor_role,
+             action,
+             timestamp
+           FROM approval_audit
+           WHERE approval_id = ?
+           ORDER BY timestamp ASC, id ASC
+           LIMIT 100`,
+          approvalId
+        ).toArray();
+
+        return respond({
+          success: true,
+          approval_id: approvalId,
+          events: auditEvents
+        }, 200);
+
+      } catch (error) {
+        console.error("APPROVAL AUDIT READ ERROR");
+
+        return respond({
+          success: false,
+          error: "No se pudo consultar la auditoría."
+        }, 500);
+      }
+    }
+
 // CREAR SOLICITUD: SOLO ADMIN2
     if (
       request.method === "POST" &&
