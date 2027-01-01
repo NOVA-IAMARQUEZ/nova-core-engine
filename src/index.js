@@ -2950,8 +2950,10 @@ PROTECCIÓN DE MEMORIA E INVESTIGACIÓN:
           error: "No se pudo completar la consulta.",
           failed_stage: failureStage,
           detail: "Consulta los registros del Worker para obtener información técnica."
-        }, 502);
+       }, 502);
       }
+
+    } // CIERRE DE LA RUTA /api/message
 
     return json({
       success: false,
