@@ -3611,7 +3611,12 @@ export class ApprovalsDurableObject {
           message: "Solicitud creada correctamente."
         }, 201);
 
-      } catch {
+      } catch (error) {
+        console.error(
+          "APPROVAL CREATE ERROR:",
+          error?.message || "Unknown error"
+        );
+
         return respond({
           success: false,
           error: "No se pudo guardar la solicitud."
