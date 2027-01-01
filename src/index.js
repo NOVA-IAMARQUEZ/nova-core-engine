@@ -3766,7 +3766,12 @@ export class ApprovalsDurableObject {
           message: "Decisión registrada. No se ejecutó ninguna acción."
         });
 
-      } catch {
+      } catch (error) {
+        console.error(
+          "APPROVAL DECISION ERROR:",
+          error?.message || "Unknown error"
+        );
+
         return respond({
           success: false,
           error: "No se pudo registrar la decisión."
