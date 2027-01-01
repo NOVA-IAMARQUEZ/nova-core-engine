@@ -3414,7 +3414,8 @@ export class ApprovalsDurableObject {
       }
     }
 
-    // CREAR SOLICITUD: SOLO ADMIN2
+    
+// CREAR SOLICITUD: SOLO ADMIN2
     if (
       request.method === "POST" &&
       url.pathname === "/requests"
@@ -3454,7 +3455,7 @@ export class ApprovalsDurableObject {
 
       try {
         this.ctx.storage.transactionSync(() => {
-          sql.exec(
+          const approvalResult = sql.exec(
             `INSERT INTO approvals (
               id,
               text,
@@ -3469,7 +3470,11 @@ export class ApprovalsDurableObject {
             timestamp
           );
 
-          sql.exec(
+          if (approvalResult.rowsWritten !== 1) {
+            throw new Error("Approval insert failed.");
+          }
+
+          const auditResult = sql.exec(
             `INSERT INTO approval_audit (
               id,
               approval_id,
@@ -3483,6 +3488,10 @@ export class ApprovalsDurableObject {
             "created",
             timestamp
           );
+
+          if (auditResult.rowsWritten !== 1) {
+            throw new Error("Approval audit insert failed.");
+          }
         });
 
         return respond({
@@ -3500,7 +3509,8 @@ export class ApprovalsDurableObject {
       }
     }
 
-    // VALIDAR RUTA DE DECISIÓN
+
+// VALIDAR RUTA DE DECISIÓN
     const decisionMatch = url.pathname.match(
       /^\/requests\/([0-9a-f-]{36})\/decision$/i
     );
@@ -3573,7 +3583,7 @@ export class ApprovalsDurableObject {
             return;
           }
 
-          sql.exec(
+          const updateResult = sql.exec(
             `UPDATE approvals
              SET state = ?,
                  decided_by = ?,
@@ -3586,7 +3596,11 @@ export class ApprovalsDurableObject {
             approvalId
           );
 
-          sql.exec(
+          if (updateResult.rowsWritten !== 1) {
+            throw new Error("Approval update failed.");
+          }
+
+          const auditResult = sql.exec(
             `INSERT INTO approval_audit (
               id,
               approval_id,
@@ -3600,6 +3614,10 @@ export class ApprovalsDurableObject {
             decision,
             timestamp
           );
+
+          if (auditResult.rowsWritten !== 1) {
+            throw new Error("Approval audit insert failed.");
+          }
 
           outcome = "success";
         });
@@ -3641,6 +3659,3 @@ export class ApprovalsDurableObject {
       success: false,
       error: "Ruta no encontrada."
     }, 404);
-  }
-}
-
