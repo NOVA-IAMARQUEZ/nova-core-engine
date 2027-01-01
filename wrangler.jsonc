@@ -14,6 +14,16 @@
       "id": "7d38fcdd1c1c467cbca95c8556877703"
     }
   ],
+  "ratelimits": [
+    {
+      "name": "NOVA_LOGIN_LIMITER",
+      "namespace_id": "2026123101",
+      "simple": {
+        "limit": 10,
+        "period": 60
+      }
+    }
+  ],
   "durable_objects": {
     "bindings": [
       {
