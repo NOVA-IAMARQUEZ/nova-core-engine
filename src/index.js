@@ -3769,3 +3769,5 @@ export class ApprovalsDurableObject {
       success: false,
       error: "Ruta no encontrada."
     }, 404);
+  }
+}
