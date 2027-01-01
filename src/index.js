@@ -568,6 +568,14 @@ export default {
           error: "Configuración administrativa incompleta."
         }, 503);
       }
+            /* COMPROBAR LIMITADOR DE INTENTOS */
+
+      if (!env.NOVA_LOGIN_LIMITER) {
+        return json({
+          success: false,
+          error: "Protección de acceso no configurada."
+        }, 503);
+      }
 
       try {
 
@@ -693,6 +701,49 @@ export default {
             error: "Credenciales inválidas."
           }, 400);
         }
+        
+        /* CONTROL GENERAL DE INTENTOS DE ACCESO */
+
+        const clientIp =
+          request.headers.get("CF-Connecting-IP");
+
+        if (!clientIp) {
+          return json({
+            success: false,
+            error: "No se pudo verificar el origen de acceso."
+          }, 503);
+        }
+
+        let rateLimit;
+
+        try {
+          rateLimit =
+            await env.NOVA_LOGIN_LIMITER.limit({
+              key: `admin-login:${clientIp}`
+            });
+
+        } catch (error) {
+          console.error("ADMIN LOGIN LIMITER ERROR:", {
+            message: safeError(error?.message, [
+              env.NOVA_ADMIN_KEY,
+              env.NOVA_ADMIN2_KEY,
+              env.NOVA_SESSION_SECRET
+            ])
+          });
+
+          return json({
+            success: false,
+            error: "La protección de acceso no está disponible."
+          }, 503);
+        }
+
+        if (!rateLimit.success) {
+          return json({
+            success: false,
+            error: "Demasiados intentos. Espera un minuto."
+          }, 429);
+        }
+
 
         /* IDENTIFICAR ROL */
 
@@ -706,9 +757,11 @@ export default {
           role = "admin2";
         }
 
+        
         /* REGISTRAR INTENTO DENEGADO */
 
         if (!role) {
+
           try {
             await recordSecurityEvent(env, {
               actor: "unauthenticated",
@@ -717,6 +770,7 @@ export default {
               outcome: "denied",
               reason: "invalid_credentials"
             });
+
           } catch (error) {
             console.error("SECURITY AUDIT ERROR:", {
               message: safeError(error?.message, [
