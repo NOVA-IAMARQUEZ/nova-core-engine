@@ -277,6 +277,92 @@ const safeError = (value, secrets = []) => {
   return message.slice(0, 1000);
 };
 
+/* =====================================================
+   NOVA CORE - LECTOR SEGURO DE CUERPOS HTTP
+   Límite real de bytes mediante lectura por fragmentos
+===================================================== */
+
+async function readLimitedRequestText(request, maxBytes) {
+  const contentLength = request.headers.get("content-length");
+
+  if (contentLength !== null) {
+    if (!/^\d+$/.test(contentLength)) {
+      return {
+        ok: false,
+        status: 400
+      };
+    }
+
+    if (Number(contentLength) > maxBytes) {
+      return {
+        ok: false,
+        status: 413
+      };
+    }
+  }
+
+  if (!request.body) {
+    return {
+      ok: false,
+      status: 400
+    };
+  }
+
+  const reader = request.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+
+      if (done) break;
+
+      totalBytes += value.byteLength;
+
+      if (totalBytes > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {}
+
+        return {
+          ok: false,
+          status: 413
+        };
+      }
+
+      chunks.push(value);
+    }
+
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+
+    const decoded = new TextDecoder("utf-8", {
+      fatal: true
+    }).decode(combined);
+
+    return {
+      ok: true,
+      text: decoded
+    };
+
+  } catch (error) {
+    try {
+      await reader.cancel();
+    } catch {}
+
+    return {
+      ok: false,
+      status: 400
+    };
+  }
+}
+
 export default {
   async fetch(request, env) {
     const origin = request.headers.get("Origin");
@@ -1142,7 +1228,12 @@ if (request.method === "GET" && url.pathname === "/api/memory") {
         note &&
         typeof note === "object" &&
         !Array.isArray(note) &&
-        typeof note.id === "string"
+        validNoteId(note.id) &&
+        typeof note.text === "string" &&
+        note.text.length >= 1 &&
+        note.text.length <= 2000 &&
+        typeof note.date === "string" &&
+        Number.isFinite(Date.parse(note.date))
       )
     ) {
       throw new Error("INVALID_MEMORY_STRUCTURE");
@@ -1237,19 +1328,25 @@ if (request.method === "POST" && url.pathname === "/api/memory") {
     }, 503);
   }
 
+  
   let body;
 
+  const bodyResult = await readLimitedRequestText(
+    request,
+    16384
+  );
+
+  if (!bodyResult.ok) {
+    return json({
+      success: false,
+      error: bodyResult.status === 413
+        ? "La solicitud supera el tamaño permitido."
+        : "El cuerpo de la solicitud no es válido."
+    }, bodyResult.status);
+  }
+
   try {
-    const rawBody = await request.text();
-
-    if (new TextEncoder().encode(rawBody).length > 16384) {
-      return json({
-        success: false,
-        error: "La solicitud supera el tamaño permitido."
-      }, 413);
-    }
-
-    body = JSON.parse(rawBody);
+    body = JSON.parse(bodyResult.text);
 
     if (
       !body ||
@@ -1298,12 +1395,16 @@ if (request.method === "POST" && url.pathname === "/api/memory") {
         item &&
         typeof item === "object" &&
         !Array.isArray(item) &&
-        typeof item.id === "string"
+        validNoteId(item.id) &&
+        typeof item.text === "string" &&
+        item.text.length >= 1 &&
+        item.text.length <= 2000 &&
+        typeof item.date === "string" &&
+        Number.isFinite(Date.parse(item.date))
       )
     ) {
       throw new Error("INVALID_MEMORY_STRUCTURE");
     }
-
     await recordSecurityEvent(env, {
       actor: "owner",
       action: "save_memory",
@@ -1427,11 +1528,9 @@ if (request.method === "DELETE" && url.pathname === "/api/memory") {
   const id = url.searchParams.get("memory_id");
   const noteId = url.searchParams.get("note_id");
 
-  if (
+    if (
     !validMemoryId(id) ||
-    typeof noteId !== "string" ||
-    noteId.length < 1 ||
-    noteId.length > 100
+    !validNoteId(noteId)
   ) {
     return json({
       success: false,
@@ -1449,12 +1548,16 @@ if (request.method === "DELETE" && url.pathname === "/api/memory") {
         note &&
         typeof note === "object" &&
         !Array.isArray(note) &&
-        typeof note.id === "string"
+        validNoteId(note.id) &&
+        typeof note.text === "string" &&
+        note.text.length >= 1 &&
+        note.text.length <= 2000 &&
+        typeof note.date === "string" &&
+        Number.isFinite(Date.parse(note.date))
       )
     ) {
       throw new Error("INVALID_MEMORY_STRUCTURE");
     }
-
     const updated = notes.filter(note => note.id !== noteId);
 
     if (updated.length === notes.length) {
@@ -1524,19 +1627,27 @@ if (request.method === "DELETE" && url.pathname === "/api/memory") {
 // NOVA CORE 0.7.0
 
 // MEMORIA DE EVALUACIONES
-
 // VALIDAR ESTRUCTURA DE EVALUACIONES
 const isValidEvaluationList = value =>
   Array.isArray(value) &&
+  value.length <= 100 &&
   value.every(item =>
     item &&
     typeof item === "object" &&
     !Array.isArray(item) &&
-    typeof item.id === "string" &&
+    validEvaluationId(item.id) &&
     typeof item.title === "string" &&
+    item.title.length >= 1 &&
+    item.title.length <= 120 &&
     typeof item.evaluation === "string" &&
+    item.evaluation.length >= 1 &&
+    item.evaluation.length <= 10000 &&
     typeof item.date === "string" &&
-    typeof item.state === "string"
+    item.date.length <= 64 &&
+    Number.isFinite(Date.parse(item.date)) &&
+    typeof item.state === "string" &&
+    item.state.length >= 1 &&
+    item.state.length <= 100
   );
 
 // CONSULTAR EVALUACIONES
@@ -1718,30 +1829,22 @@ if (
   }
 
   try {
-    const contentLength = Number(
-      request.headers.get("content-length") || 0
+    
+    const bodyResult = await readLimitedRequestText(
+      request,
+      48 * 1024
     );
 
-    if (
-      Number.isFinite(contentLength) &&
-      contentLength > 48 * 1024
-    ) {
+    if (!bodyResult.ok) {
       return json({
         success: false,
-        error: "El contenido supera el tamaño permitido."
-      }, 413);
+        error: bodyResult.status === 413
+          ? "El contenido supera el tamaño permitido."
+          : "El cuerpo de la solicitud no es válido."
+      }, bodyResult.status);
     }
 
-    const rawBody = await request.text();
-
-    if (
-      new TextEncoder().encode(rawBody).length > 48 * 1024
-    ) {
-      return json({
-        success: false,
-        error: "El contenido supera el tamaño permitido."
-      }, 413);
-    }
+    const rawBody = bodyResult.text;
 
     let body;
 
@@ -1940,9 +2043,7 @@ if (
 
   if (
     !validMemoryId(id) ||
-    typeof evaluationId !== "string" ||
-    evaluationId.length < 1 ||
-    evaluationId.length > 100
+    !validEvaluationId(evaluationId)
   ) {
     return json({
       success: false,
@@ -2123,6 +2224,7 @@ if (
     let cursor;
     let listComplete = false;
     let invalidEvents = 0;
+    const usedCursors = new Set();
 
     // LÍMITE DE SEGURIDAD: 10 PÁGINAS DE 100 REGISTROS
     for (let page = 0; page < 10; page++) {
@@ -2139,12 +2241,22 @@ if (
 
       if (
         !result ||
-        !Array.isArray(result.keys)
+        typeof result !== "object" ||
+        !Array.isArray(result.keys) ||
+        result.keys.length > 100 ||
+        !result.keys.every(item =>
+          item &&
+          typeof item === "object" &&
+          !Array.isArray(item) &&
+          typeof item.name === "string" &&
+          item.name.startsWith("v1:security:events:") &&
+          item.name.length <= 200
+        )
       ) {
         throw new Error("Invalid audit listing response.");
       }
-
       // LECTURA CONCURRENTE DE LOS REGISTROS DE ESTA PÁGINA
+      
       const pageEvents = await Promise.all(
         result.keys.map(item =>
           env.MEMORY.get(item.name, "json")
@@ -2157,17 +2269,49 @@ if (
           typeof event !== "object" ||
           Array.isArray(event) ||
           typeof event.timestamp !== "string" ||
+          event.timestamp.length > 64 ||
           !Number.isFinite(Date.parse(event.timestamp)) ||
           typeof event.actor !== "string" ||
+          event.actor.length < 1 ||
+          event.actor.length > 64 ||
           typeof event.action !== "string" ||
+          event.action.length < 1 ||
+          event.action.length > 100 ||
           typeof event.resource !== "string" ||
-          typeof event.outcome !== "string"
+          event.resource.length < 1 ||
+          event.resource.length > 150 ||
+          typeof event.outcome !== "string" ||
+          event.outcome.length < 1 ||
+          event.outcome.length > 32 ||
+          (
+            event.reason !== undefined &&
+            (
+              typeof event.reason !== "string" ||
+              event.reason.length > 500
+            )
+          )
         ) {
           invalidEvents++;
           continue;
         }
 
-        events.push(event);
+        const safeEvent = {
+          timestamp: event.timestamp,
+          actor: event.actor,
+          action: event.action,
+          resource: event.resource,
+          outcome: event.outcome
+        };
+
+        if (event.reason !== undefined) {
+          safeEvent.reason = event.reason;
+        }
+
+        events.push(safeEvent);
+      }
+
+      if (typeof result.list_complete !== "boolean") {
+        throw new Error("Invalid audit pagination status.");
       }
 
       if (result.list_complete === true) {
@@ -2179,10 +2323,16 @@ if (
         typeof result.cursor !== "string" ||
         !result.cursor
       ) {
-        break;
+        throw new Error("Missing audit pagination cursor.");
       }
 
+      if (usedCursors.has(result.cursor)) {
+        throw new Error("Repeated audit pagination cursor.");
+      }
+
+      usedCursors.add(result.cursor);
       cursor = result.cursor;
+      
     }
 
     events.sort(
@@ -2230,6 +2380,60 @@ if (
           ai_connected: false,
           error: "El servicio Workers AI no está disponible."
         }, 503);
+      }
+
+      
+      /* ========================================
+         PROTECCIÓN DE FRECUENCIA DEL CHAT
+         LÍMITE: 10 SOLICITUDES POR MINUTO/IP
+      ======================================== */
+
+      if (!env.NOVA_LOGIN_LIMITER) {
+        return json({
+          success: false,
+          error: "Protección de solicitudes no configurada."
+        }, 503);
+      }
+
+      const clientIp =
+        request.headers.get("CF-Connecting-IP");
+
+      if (!clientIp) {
+        return json({
+          success: false,
+          error: "No se pudo verificar el origen de la solicitud."
+        }, 503);
+      }
+
+      let messageRateLimit;
+
+      try {
+        messageRateLimit =
+          await env.NOVA_LOGIN_LIMITER.limit({
+            key: `nova-message:${clientIp}`
+          });
+
+      } catch (error) {
+        console.error("MESSAGE RATE LIMITER ERROR:", {
+          message: safeError(error?.message, [
+            env.NOVA_ADMIN_KEY,
+            env.NOVA_ADMIN2_KEY,
+            env.NOVA_SESSION_SECRET,
+            env.TAVILY_API_KEY
+          ])
+        });
+
+        return json({
+          success: false,
+          error: "La protección del chat no está disponible."
+        }, 503);
+      }
+
+      if (!messageRateLimit.success) {
+        return json({
+          success: false,
+          error: "Has alcanzado el límite de solicitudes. Inténtalo nuevamente en un minuto."
+        }, 429);
       }
 
       let failureStage = "validación";
@@ -2469,64 +2673,73 @@ if (
           }
 
           failureStage = "Lectura de resultados de Tavily";
+          
+        let searchText = "";
+        let reader;
 
-          let searchText = "";
+        try {
+          reader = searchResponse.body?.getReader();
 
-          try {
-            const reader = searchResponse.body?.getReader();
-
-            if (!reader) {
-              throw new Error("Respuesta de Tavily sin contenido.");
-            }
-
-            const chunks = [];
-            let totalBytes = 0;
-            const MAX_TAVILY_BYTES = 65536;
-
-            while (true) {
-              const { done, value } = await reader.read();
-
-              if (done) break;
-
-              totalBytes += value.byteLength;
-
-              if (totalBytes > MAX_TAVILY_BYTES) {
-                await reader.cancel();
-                throw new Error("Respuesta de Tavily demasiado grande.");
-              }
-
-              chunks.push(value);
-            }
-
-            const combined = new Uint8Array(totalBytes);
-            let offset = 0;
-
-            for (const chunk of chunks) {
-              combined.set(chunk, offset);
-              offset += chunk.byteLength;
-            }
-
-            searchText = new TextDecoder(
-              "utf-8",
-              { fatal: true }
-            ).decode(combined);
-
-          } catch (error) {
-            console.error("TAVILY RESPONSE READ ERROR:", {
-              message: safeError(error?.message, [
-                env.NOVA_ADMIN_KEY,
-                env.NOVA_ADMIN2_KEY,
-                env.NOVA_SESSION_SECRET,
-                env.TAVILY_API_KEY
-              ])
-            });
-
-            return json({
-              success: false,
-              error: "No se pudo leer correctamente la respuesta de investigación.",
-              failed_stage: "Tavily"
-            }, 502);
+          if (!reader) {
+            throw new Error("Respuesta de Tavily sin contenido.");
           }
+
+          const chunks = [];
+          let totalBytes = 0;
+          const MAX_TAVILY_BYTES = 65536;
+
+          while (true) {
+            const { done, value } = await reader.read();
+
+            if (done) break;
+
+            totalBytes += value.byteLength;
+
+            if (totalBytes > MAX_TAVILY_BYTES) {
+              throw new Error("Respuesta de Tavily demasiado grande.");
+            }
+
+            chunks.push(value);
+          }
+
+          const combined = new Uint8Array(totalBytes);
+          let offset = 0;
+
+          for (const chunk of chunks) {
+            combined.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+
+          searchText = new TextDecoder(
+            "utf-8",
+            { fatal: true }
+          ).decode(combined);
+
+        } catch (error) {
+          try {
+            await reader?.cancel();
+          } catch {}
+
+          console.error("TAVILY RESPONSE READ ERROR:", {
+            message: safeError(error?.message, [
+              env.NOVA_ADMIN_KEY,
+              env.NOVA_ADMIN2_KEY,
+              env.NOVA_SESSION_SECRET,
+              env.TAVILY_API_KEY
+            ])
+          });
+
+          return json({
+            success: false,
+            error: "No se pudo leer correctamente la respuesta de investigación.",
+            failed_stage: "Tavily"
+          }, 502);
+
+        } finally {
+          try {
+            reader?.releaseLock();
+          } catch {}
+        }
 
           let searchData;
 
@@ -2543,7 +2756,9 @@ if (
           if (
             !searchData ||
             typeof searchData !== "object" ||
-            !Array.isArray(searchData.results)
+            Array.isArray(searchData) ||
+            !Array.isArray(searchData.results) ||
+            searchData.results.length > 100
           ) {
             return json({
               success: false,
@@ -2557,7 +2772,13 @@ if (
           let totalContextLength = 0;
 
           for (const item of results) {
-            if (!item || typeof item !== "object") continue;
+            if (
+              !item ||
+              typeof item !== "object" ||
+              Array.isArray(item)
+            ) {
+              continue;
+            }
 
             const title =
               typeof item.title === "string"
@@ -2571,7 +2792,10 @@ if (
 
             let safeUrl = "";
 
-            if (typeof item.url === "string") {
+            if (
+              typeof item.url === "string" &&
+              item.url.length <= 2048
+            ) {
               try {
                 const parsedUrl = new URL(item.url);
 
@@ -2581,7 +2805,7 @@ if (
                   !parsedUrl.username &&
                   !parsedUrl.password
                 ) {
-                  safeUrl = parsedUrl.href.slice(0, 2048);
+                  safeUrl = parsedUrl.href;
                 }
               } catch {
                 safeUrl = "";
@@ -2627,6 +2851,7 @@ if (
             .join("\n\n");
 
           researchPerformed = true;
+
         }
              
        
@@ -2713,14 +2938,30 @@ if (
             notes = [];
           }
 
-          if (!Array.isArray(notes)) {
+
+          if (
+            !Array.isArray(notes) ||
+            notes.length > 100 ||
+            !notes.every(note =>
+              note &&
+              typeof note === "object" &&
+              !Array.isArray(note) &&
+              validNoteId(note.id) &&
+              typeof note.text === "string" &&
+              note.text.length >= 1 &&
+              note.text.length <= 2000 &&
+              typeof note.date === "string" &&
+              note.date.length <= 64 &&
+              Number.isFinite(Date.parse(note.date))
+            )
+          ) {
             console.error("MEMORY DATA FORMAT ERROR:", {
-              reason: "Stored memory is not an array."
+              reason: "Stored memory structure is invalid."
             });
 
             return json({
               success: false,
-              error: "El formato de la memoria almacenada no es válido."
+              error: "La estructura de la memoria almacenada no es válida."
             }, 503);
           }
 
@@ -2733,14 +2974,6 @@ if (
           let memoryContextLength = 0;
 
           for (const note of notes.slice(0, MAX_MEMORY_NOTES)) {
-            if (
-              !note ||
-              typeof note !== "object" ||
-              typeof note.text !== "string"
-            ) {
-              continue;
-            }
-
             const text = note.text.trim().slice(0, MAX_NOTE_LENGTH);
 
             if (!text) continue;
@@ -2860,7 +3093,7 @@ PROTECCIÓN DE MEMORIA E INVESTIGACIÓN:
           }
         });
 
-        
+
         // PROCESAR RESPUESTA DEL MODELO
         failureStage = "Procesamiento de respuesta del modelo";
 
@@ -2869,7 +3102,11 @@ PROTECCIÓN DE MEMORIA E INVESTIGACIÓN:
         if (typeof result === "string") {
           answer = result;
 
-        } else if (result && typeof result === "object") {
+        } else if (
+          result &&
+          typeof result === "object" &&
+          !Array.isArray(result)
+        ) {
           const messageContent =
             result.choices?.[0]?.message?.content ??
             result.result?.choices?.[0]?.message?.content;
@@ -2887,6 +3124,8 @@ PROTECCIÓN DE MEMORIA E INVESTIGACIÓN:
             answer = answer
               .filter(part =>
                 part &&
+                typeof part === "object" &&
+                !Array.isArray(part) &&
                 typeof part.text === "string"
               )
               .map(part => part.text)
@@ -2898,22 +3137,26 @@ PROTECCIÓN DE MEMORIA E INVESTIGACIÓN:
           }
         }
 
-        answer = answer.trim();
+        if (typeof answer === "string") {
+          answer = answer.trim();
+        }
 
-        if (!answer) {
-          console.error("MODEL RESPONSE EMPTY:", {
+        const MAX_MODEL_RESPONSE_LENGTH = 20000;
+
+        if (
+          !answer ||
+          answer.length > MAX_MODEL_RESPONSE_LENGTH
+        ) {
+          console.error("MODEL RESPONSE INVALID:", {
+            responseType: typeof answer,
+            responseLength: answer.length,
             keys: result && typeof result === "object"
               ? Object.keys(result).slice(0, 20)
-              : [],
-            choiceCount: Array.isArray(result?.choices)
-              ? result.choices.length
-              : 0,
-            responsePresent: Boolean(result?.response),
-            nestedResponsePresent: Boolean(result?.result?.response)
+              : []
           });
 
           throw new Error(
-            "El modelo no devolvió una respuesta válida."
+            "El modelo devolvió una respuesta vacía o demasiado extensa."
           );
         }
 
@@ -3054,11 +3297,14 @@ export class ApprovalsDurableObject {
         };
       }
 
-      const reader = request.body.getReader();
-      const chunks = [];
-      let totalBytes = 0;
+      let reader;
 
       try {
+        reader = request.body.getReader();
+
+        const chunks = [];
+        let totalBytes = 0;
+
         while (true) {
           const { done, value } = await reader.read();
 
@@ -3067,7 +3313,9 @@ export class ApprovalsDurableObject {
           totalBytes += value.byteLength;
 
           if (totalBytes > maxBytes) {
-            await reader.cancel();
+            try {
+              await reader.cancel();
+            } catch {}
 
             return {
               success: false,
@@ -3111,13 +3359,18 @@ export class ApprovalsDurableObject {
 
       } catch {
         try {
-          await reader.cancel();
+          await reader?.cancel();
         } catch {}
 
         return {
           success: false,
           status: 400
         };
+
+      } finally {
+        try {
+          reader?.releaseLock();
+        } catch {}
       }
     };
 
