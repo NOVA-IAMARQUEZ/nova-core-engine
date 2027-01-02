@@ -514,7 +514,7 @@ if (
 // Solo ADMIN2 puede crear solicitudes.
 if (
   request.method === "POST" &&
-  !approvalDecisionMatch &&
+  url.pathname === "/api/approvals" &&
   session.role !== "admin2"
 ) {
   return json({
@@ -522,7 +522,8 @@ if (
     error: "Solo ADMIN2 puede crear solicitudes."
   }, 403);
 }
-      /* PREPARAR RUTA INTERNA */
+
+/* PREPARAR RUTA INTERNA */
 
 const internalPath = approvalDecisionMatch
   ? `/requests/${approvalDecisionMatch[1]}/decision`
@@ -530,12 +531,11 @@ const internalPath = approvalDecisionMatch
   ? `/requests/${approvalAuditMatch[1]}/audit`
   : "/requests";
 
-      const internalHeaders = new Headers({
-        "X-NOVA-Actor-Role": session.role
-      });
+const internalHeaders = new Headers({
+  "X-NOVA-Actor-Role": session.role
+});
 
-      let internalBody;
-
+let internalBody;
       /* LÍMITE ESTRICTO DEL CUERPO: 8 KiB */
 
       if (request.method === "POST") {
